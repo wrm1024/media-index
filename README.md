@@ -1,8 +1,8 @@
 # media-index · 本地素材索引与选片工具
 
 [![CI](https://github.com/wrm1024/media-index/actions/workflows/ci.yml/badge.svg)](https://github.com/wrm1024/media-index/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Python 3.10](https://img.shields.io/badge/python-3.10-blue.svg)](https://www.python.org/downloads/release/python-3100/)
+
+**MIT License** ｜ **Python 3.10+** ｜ 全程本地离线，不上传任何图片
 
 把散落在 NAS / 移动硬盘里的几十万张照片和视频，变成**可检索、可筛选、可打分**的本地库。
 
