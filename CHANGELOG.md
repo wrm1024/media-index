@@ -37,5 +37,5 @@
   侧栏统计必须按数据版本缓存。这三处是界面卡顿的主要来源。
 - 计划任务的动作指向 `.bat` 会每 5 分钟弹一次黑窗口，应改用 `pythonw.exe`。
 
-[Unreleased]: https://github.com/OWNER/REPO/compare/v1.0.0...HEAD
-[1.0.0]: https://github.com/OWNER/REPO/releases/tag/v1.0.0
+[Unreleased]: ../compare/v1.0.0...HEAD
+[1.0.0]: ../releases/tag/v1.0.0
