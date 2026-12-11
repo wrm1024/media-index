@@ -1,5 +1,9 @@
 # media-index · 本地素材索引与选片工具
 
+[![CI](https://github.com/wrm1024/media-index/actions/workflows/ci.yml/badge.svg)](https://github.com/wrm1024/media-index/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Python 3.10](https://img.shields.io/badge/python-3.10-blue.svg)](https://www.python.org/downloads/release/python-3100/)
+
 把散落在 NAS / 移动硬盘里的几十万张照片和视频，变成**可检索、可筛选、可打分**的本地库。
 
 全部在**本机离线**完成：不调用任何云服务，不上传一张图片，不需要账号。
@@ -58,7 +62,7 @@
 ## 4. 安装
 
 ```bash
-git clone <本仓库地址> media-index
+git clone https://github.com/wrm1024/media-index.git
 cd media-index
 python -m venv venv
 
