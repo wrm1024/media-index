@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      # 这里刻意不装 requirements.txt：torch / transformers 加起来几个 GB，
+      # 而真正能脱离数据与模型独立跑的只有「语法」和「描述解析器」两项。
+      # 重依赖相关的验证放在本地做（见 CONTRIBUTING.md）。
+      - name: 语法检查
+        run: python -m compileall -q -x '(^|/)venv' .
+
+      - name: 描述解析器单测
+        run: python test_caption_parse.py
+
+      - name: 检查仓库里没有被误提交的数据文件
+        run: |
+          set -e
+          bad=$(git ls-files | grep -Ei '(^|/)(index\.db|thumbs|frames|faces_out|models|venv)/|\.(webp|heic|mp4|csv|xlsx)$' || true)
+          if [ -n "$bad" ]; then
+            echo "以下路径不该进仓库："; echo "$bad"; exit 1
+          fi
+          echo "OK：未发现数据或模型文件"

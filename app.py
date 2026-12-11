@@ -1,0 +1,1617 @@
+"""
+阶段 6：素材检索界面（Streamlit）
+
+启动：
+    D:\\media-index\\run_ui.bat     （双击）
+或：
+    D:\\media-index\\venv\\Scripts\\streamlit run D:\\media-index\\app.py
+
+核心不是"看照片"，而是**按分项条件筛出可用的短视频素材**：
+    曝光合格 + 竖屏友好 + 时长 3-60 秒 + 分辨率 >= 1080p
+
+三个页签：
+    网格浏览   —— 缩略图墙，按分数/时间排序，点开看详情
+    按地点分组 —— 同一批结果按 GPS 地点分开摆，找"那次旅行拍的"最顺手
+    已选素材   —— 勾过的素材，一键复制到本机目录 + 导出 CSV 详情
+"""
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import shutil
+import sqlite3
+import time
+from contextlib import contextmanager
+from datetime import date, datetime
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import streamlit as st
+
+HERE = Path(__file__).resolve().parent
+DB = HERE / "index.db"
+
+# ---------------------------------------------------------------- 性能埋点
+# 界面卡的时候要知道「卡在哪一步」，别靠猜。每次脚本运行（= 浏览器里每点一下
+# 都会触发一次）把各段耗时写进 logs\ui_perf.log，一行一次运行：
+#     [19:41:02] run=1234ms │ load 18 │ filter 62 │ export 240 │ cards 610 │ 60张图
+# 慢于阈值的段落会单独列出。关掉：设环境变量 MEDIA_UI_PERF=0。
+# 日志超过 2MB 自动滚一份 .1，不会无限长大。
+PERF_ON = os.environ.get("MEDIA_UI_PERF", "1") != "0"
+PERF_LOG = HERE / "logs" / "ui_perf.log"
+PERF_LOG_MAX = 2 * 1024 * 1024
+_PERF: dict[str, float] = {}
+_RUN_T0 = time.perf_counter()
+
+
+@contextmanager
+def perf(label: str, warn_ms: float = 0):
+    """给一段代码计时，累积到本次运行的 _PERF 里。
+
+    warn_ms > 0 时，超过这个耗时会多打一行明细——用来盯住"本该很快却慢了"
+    的段落（比如缓存命中却还要 200ms 的 load）。
+    """
+    if not PERF_ON:
+        yield
+        return
+    t0 = time.perf_counter()
+    try:
+        yield
+    finally:
+        dt = (time.perf_counter() - t0) * 1000
+        _PERF[label] = _PERF.get(label, 0.0) + dt
+        if warn_ms and dt > warn_ms:
+            _perf_write(f"  ! {label} 慢：{dt:.0f}ms（阈值 {warn_ms:.0f}ms）")
+
+
+def _perf_write(line: str):
+    try:
+        PERF_LOG.parent.mkdir(exist_ok=True)
+        if PERF_LOG.exists() and PERF_LOG.stat().st_size > PERF_LOG_MAX:
+            shutil.move(str(PERF_LOG), str(PERF_LOG) + ".1")
+        with open(PERF_LOG, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except Exception:      # noqa: BLE001  记日志失败绝不能让界面挂掉
+        pass
+
+
+def perf_flush(note: str = ""):
+    """一次脚本运行结束时把汇总行写进日志。"""
+    if not PERF_ON or not _PERF:
+        return
+    total = (time.perf_counter() - _RUN_T0) * 1000
+    parts = " │ ".join(f"{k} {v:.0f}" for k, v in
+                       sorted(_PERF.items(), key=lambda kv: -kv[1]))
+    _perf_write(f"[{datetime.now():%H:%M:%S}] run={total:.0f}ms │ {parts}"
+                + (f" │ {note}" if note else ""))
+    _PERF.clear()
+
+
+
+def db_conn():
+    """连索引库。慢一点也要等，别直接抛 database is locked。
+
+    库是 WAL 模式，后台跑人脸检测/建向量时一直在写；默认 5 秒的忙等
+    在那种时候不够用，用户点一下"保存名字"就会看到一坨红字报错。
+    读也一样走这里，省得每处单独记参数。
+    """
+    con = sqlite3.connect(DB, timeout=30)
+    con.execute("PRAGMA busy_timeout=30000")
+    return con
+
+THUMBS = HERE / "thumbs"
+FACES_OUT = HERE / "faces_out"
+CLIP_MODEL = "OFA-Sys/chinese-clip-vit-large-patch14"
+_local_clip = HERE / "models" / "chinese-clip-vit-large-patch14"
+CLIP_SRC = str(_local_clip) if (_local_clip / "config.json").exists() else CLIP_MODEL
+
+# 复制素材的默认目标。放在用户目录下比较直观，也能自己改。
+DEFAULT_DEST = str(Path.home() / "Pictures" / "素材挑选")
+
+SCORE_LABELS = {
+    "exposure_score": "曝光",
+    "sharpness_score": "清晰度",
+    "composition_score": "构图",
+    "vertical_score": "竖屏友好",
+    "total_score": "综合",
+}
+
+st.set_page_config(page_title="素材索引", layout="wide", page_icon="🎬")
+
+
+@st.cache_resource(show_spinner="加载语义模型……")
+def get_clip():
+    """语义搜索模型。没装 torch/transformers 或没建向量时返回 None，界面降级为纯筛选。"""
+    try:
+        import os
+        os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
+        import torch
+        from transformers import ChineseCLIPModel, ChineseCLIPProcessor
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        dtype = torch.float16 if device == "cuda" else torch.float32
+        model = ChineseCLIPModel.from_pretrained(
+            CLIP_SRC, torch_dtype=dtype,
+            local_files_only=(CLIP_SRC != CLIP_MODEL)).to(device).eval()
+        proc = ChineseCLIPProcessor.from_pretrained(
+            CLIP_SRC, local_files_only=(CLIP_SRC != CLIP_MODEL))
+        return model, proc, device, dtype, torch
+    except Exception:
+        return None
+
+
+@st.cache_resource(show_spinner="载入向量……")
+def load_vectors(_db_mtime: float):
+    """全部素材的语义向量矩阵，3.9 万 × 768 float32 ≈ 120MB。
+
+    **用 cache_resource 而不是 cache_data**：cache_data 每次命中都要把结果
+    反序列化一份新的（120MB 的拷贝，实测一两百毫秒），而 cache_resource 返回
+    同一个对象、零拷贝。这里之所以敢共享，是因为下游只做 `mat @ q` 只读运算，
+    没有任何 write 路径——共享同一个矩阵不会互相污染。
+
+    参数名带下划线：mtime 不参与缓存键（理由见 load()，WAL 下 mtime 乱跳）。
+    """
+    con = db_conn()
+    rows = list(con.execute("SELECT asset_id, dim, embedding FROM vec"))
+    con.close()
+    if not rows:
+        return None, None
+    ids = np.array([r[0] for r in rows], dtype=np.int64)
+    dim = rows[0][1]
+    mat = np.zeros((len(rows), dim), dtype=np.float32)
+    for i, (_, d, blob) in enumerate(rows):
+        v = np.frombuffer(blob, dtype=np.float16).astype(np.float32)
+        if v.shape[0] == dim:
+            mat[i] = v
+    # 标记为只读：万一以后有人不小心写了 mat[...] = x，这里能立刻炸出来，
+    # 而不是悄悄污染所有用户共用的这份数据。
+    mat.setflags(write=False)
+    return ids, mat
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def encode_query(query: str):
+    """把查询文本编码成归一化向量（缓存）。
+
+    用户经常反复搜同一个词（改别的筛选条件、翻页、切页签都会重新走一遍搜索），
+    而 CLIP 文本编码是十几毫秒的 GPU 运算 + 分词，纯属重复。按文本缓存住。
+    注意只缓存**文本向量**，不缓存相似度结果——素材库随时在变。
+    """
+    clip = get_clip()
+    if clip is None:
+        return None
+    model, proc, device, dtype, torch = clip
+    inputs = proc(text=[query], return_tensors="pt", padding=True,
+                  truncation=True, max_length=64)
+    inputs = {k: v.to(device) for k, v in inputs.items()}
+    with torch.no_grad():
+        f = model.get_text_features(**inputs)
+    f = f / f.norm(p=2, dim=-1, keepdim=True)
+    return f.cpu().to(torch.float16).numpy().astype(np.float32)[0]
+
+
+def semantic_scores(query: str, ids: np.ndarray, mat: np.ndarray):
+    q = encode_query(query)
+    if q is None:
+        return None
+    # 3.9 万 × 768 的矩阵乘，几十毫秒，比重新编码查询便宜，不必缓存
+    sims = mat @ q
+    return pd.Series(sims, index=ids)
+
+
+def data_ver() -> int:
+    """数据类型缓存的手动版本号。
+
+    缓存键原本只用 index.db 的修改时间。但库是 WAL 模式：写操作先落进
+    index.db-wal，主库文件可能好几分钟不变。所以给人物填完名字、
+    重新读库的时候，键没变，界面还是老数据——用户会觉得"名字没保存上"。
+    保存类操作完成后把这个数 +1，强制重读。
+    """
+    return st.session_state.get("data_ver", 0)
+
+
+def hidden_ver() -> int:
+    """「已删除」列表单独一个版本号。
+
+    删除/恢复只能让侧栏那个小列表作废，不该把 3.9 万行的大表也读一遍——
+    确认删除要等 1 秒多重新 load()，用户感觉是按钮卡了。
+    """
+    return st.session_state.get("hidden_ver", 0)
+
+
+@st.cache_data(ttl=120)
+def load(ver: int = 0, limit: int = 200000) -> pd.DataFrame:
+    """读全部素材主表。
+
+    缓存键只有 ver，**故意不带 index.db 的 mtime**：
+    库是 WAL，后台人脸检测每几分钟 checkpoint 一次，主库 mtime 跟着变，
+    那样每次 mtime 跳一下缓存就作废，用户随便点个按钮都要重读 1 秒。
+    界面上的数据变化只有两类：用户自己改的（走 data_ver 顶缓存，立即生效）、
+    后台跑批新增的（120 秒后自动刷新，看得见进度就行）。
+    """
+    con = db_conn()
+    _t_sql = time.perf_counter()
+    df = pd.read_sql_query(
+        """
+        SELECT a.id, a.kind, a.name, a.full_path, a.bytes, a.width, a.height,
+               a.duration, a.fps, a.vcodec, a.acodec, a.bitrate, a.pix_fmt,
+               a.taken_at, a.gps_lat, a.gps_lon, a.gps_alt,
+               a.camera_make, a.camera_model, a.lens, a.iso, a.f_number,
+               a.exposure_time, a.focal_len, a.ext, a.group_id, a.root, a.rel_path,
+               s.exposure_score, s.sharpness_score, s.composition_score,
+               s.vertical_score, s.total_score, s.mean_luma, s.over_ratio,
+               s.under_ratio, s.contrast, s.laplacian_var, s.horizon_tilt,
+               s.aspect_ratio,
+               c.caption, c.tags, c.ocr_text
+        FROM assets a
+        LEFT JOIN scores s   ON s.asset_id = a.id
+        LEFT JOIN captions c ON c.asset_id = a.id
+        WHERE a.status = 'ok'
+        LIMIT ?
+        """,
+        con, params=(limit,),
+    )
+    # 地点是派生数据，单独一张表（能随时重算，不写进 assets 脏了原始记录）
+    try:
+        geo = pd.read_sql_query("SELECT lat_r, lon_r, label, prov FROM geo", con)
+    except Exception:      # geo 表还没建（没跑过 tools/build_geo.py）
+        geo = pd.DataFrame(columns=["lat_r", "lon_r", "label", "prov"])
+    # 人脸：有人脸表就用，没有就建空列，界面统一按"没有人脸数据"处理
+    try:
+        faces = pd.read_sql_query(
+            "SELECT asset_id, GROUP_CONCAT(name, '、') AS people "
+            "FROM faces WHERE name IS NOT NULL AND name <> '' "
+            "GROUP BY asset_id", con)
+        faces = faces.rename(columns={"people": "face_names"})
+    except Exception:
+        faces = pd.DataFrame(columns=["asset_id", "face_names"])
+    # 扫描台账：详情里要区分「没检测到人脸」和「有脸但还没起名」，
+    # 否则没命名的那 756 张脸会显示成"未识别"，看着像功能没工作
+    try:
+        scan = pd.read_sql_query(
+            "SELECT asset_id, n_faces, status FROM face_scan", con)
+        scan = scan.rename(columns={"n_faces": "face_n", "status": "face_scan"})
+    except Exception:
+        scan = pd.DataFrame(columns=["asset_id", "face_n", "face_scan"])
+    # 手工修改盖在自动结果上（见文件末尾 manual_edit 那段注释）
+    try:
+        manual = pd.read_sql_query(
+            "SELECT asset_id, label AS m_label, gps_lat AS m_lat, "
+            "gps_lon AS m_lon, face_names AS m_faces, caption AS m_caption "
+            "FROM manual_edit", con)
+    except Exception:          # 还没人改过，表都不存在
+        manual = pd.DataFrame(columns=["asset_id", "m_label", "m_lat", "m_lon",
+                                       "m_faces", "m_caption"])
+    # 逻辑删除：标记过的素材整条不返回，后面所有页签、筛选、复制都自然看不到它
+    try:
+        hid = pd.read_sql_query("SELECT asset_id FROM hidden_asset", con)
+        hid_ids = set(hid["asset_id"].astype("int64"))
+    except Exception:          # 一次都没删过
+        hid_ids = set()
+    con.close()
+
+    if hid_ids:
+        df = df[~df["id"].isin(hid_ids)].reset_index(drop=True)
+
+    if df.empty:
+        return df
+
+    if not geo.empty:
+        df["lat_r"] = df["gps_lat"].round(2)
+        df["lon_r"] = df["gps_lon"].round(2)
+        df = df.merge(geo, on=["lat_r", "lon_r"], how="left")
+    else:
+        df["label"] = None
+        df["prov"] = None
+    if not faces.empty:
+        df = df.merge(faces, left_on="id", right_on="asset_id", how="left")
+        df = df.drop(columns=["asset_id"])
+    else:
+        df["face_names"] = None
+    if not scan.empty:
+        df = df.merge(scan, left_on="id", right_on="asset_id", how="left")
+        df = df.drop(columns=["asset_id"])
+    else:
+        df["face_n"] = None
+        df["face_scan"] = None
+
+    if not manual.empty:
+        df = df.merge(manual, left_on="id", right_on="asset_id", how="left")
+        df = df.drop(columns=["asset_id"])
+        has_m = df["m_label"].notna()
+        # 自己起的地名（"老家院子"）再挂个省份会很怪，省市一起置空
+        df.loc[has_m, "prov"] = None
+        # 用 where 而不是 combine_first：后者在 pandas 2.3 会为"空值合并"发
+        # FutureWarning，界面上就是一片红字，用户会以为出错了。
+        for src, dst in (("m_label", "label"), ("m_lat", "gps_lat"),
+                         ("m_lon", "gps_lon"), ("m_faces", "face_names"),
+                         ("m_caption", "caption")):
+            df[dst] = df[src].where(df[src].notna(), df[dst])
+        df = df.drop(columns=["m_label", "m_lat", "m_lon", "m_faces", "m_caption"])
+
+    df["taken_at"] = pd.to_datetime(df["taken_at"], errors="coerce")
+    df["size_mb"] = df["bytes"] / 1024 / 1024
+
+    # 分辨率字符串：原来是 df.apply(axis=1) 逐行跑，3.9 万行要 0.5 秒。
+    # 向量化成 numpy 布尔掩码 + 字符串相加，快一个数量级。
+    has_wh = df["width"].notna() & df["height"].notna()
+    w = df["width"].fillna(0).astype("int64").astype(str)
+    h = df["height"].fillna(0).astype("int64").astype(str)
+    df["res"] = (w + "x" + h).where(has_wh, "")
+
+    # 缩略图存在性：原来对 3.9 万条各做一次 Path.exists()，实测占 1.8 秒，
+    # 是首屏加载最大的一笔开销。改成先把 thumbs/ 下所有 webp 文件名扫进一个 set，
+    # 然后只在内存里查表——实测建表 0.04 秒、3.9 万次查表 0.008 秒，
+    # 整段从 1.8 秒降到 0.05 秒。文件系统元数据是热的，所以扫得很快。
+    thumb_names = set()
+    if THUMBS.exists():
+        for sub in THUMBS.iterdir():
+            if sub.is_dir():
+                thumb_names.update(p.name for p in sub.iterdir() if p.suffix == ".webp")
+    df["thumb"] = df["id"].map(
+        lambda i: str(THUMBS / f"{i:08d}"[-2:] / f"{i:08d}.webp")
+        if f"{i:08d}.webp" in thumb_names else None)
+
+    # 路径筛选用：相对目录的第一段（PHOTOS/MobileBackup、MACBOOK/Pictures……）
+    _rd = df["rel_path"].str.rsplit("/", n=1)
+    # 根目录下直接放的文件（rel_path 里没有 /）没有"相对目录"，给空串
+    rel_dir = _rd.str[0].where(_rd.str.len() > 1, "")
+    p1 = rel_dir.fillna("").str.split("/").str[0]
+    p2 = rel_dir.fillna("").str.split("/").str[1:3].str.join("/")
+    df["p1"] = p1
+    df["p2"] = p2
+    if PERF_ON:
+        _PERF["load_sql"] = (time.perf_counter() - _t_sql) * 1000
+    return df
+
+
+@st.cache_data(ttl=120)
+def face_clusters(ver: int = 0):
+    """读人脸聚类结果：每个簇多少人、叫什么名、用哪张脸当代表。
+
+    没建过 faces 表时返回空列表，界面据此决定要不要显示「人物」页签。
+    键同样只看 ver，不看 mtime，理由见 load()。
+    """
+    con = db_conn()
+    try:
+        clusters = list(con.execute("""
+            SELECT cluster_id, COUNT(*) AS n, COUNT(DISTINCT asset_id) AS na,
+                   MAX(name) AS nm
+            FROM faces WHERE cluster_id > 0
+            GROUP BY cluster_id ORDER BY n DESC
+        """))
+        rep = {r[0]: (r[1], r[2]) for r in con.execute("""
+            SELECT cluster_id, asset_id, face_idx FROM faces
+            WHERE cluster_id > 0 AND id IN (
+                SELECT MIN(id) FROM faces WHERE cluster_id > 0 GROUP BY cluster_id)
+        """)}
+    except sqlite3.OperationalError:
+        clusters, rep = [], {}
+    con.close()
+    return clusters, rep
+
+
+def face_people():
+    """侧栏「人物」筛选用：返回（人名 -> 素材数, 还没起名的簇数）。
+
+    为什么不从 df 里拿：df 只带「已命名」的 face_names，一个名字都没填时
+    df 里这一列全是空，侧栏那块筛选就整块消失了——用户会以为功能没做。
+    这里直接看聚类结果，没命名也能提示「还有 N 组待命名」。
+    """
+    clusters, _ = face_clusters(data_ver())
+    people: dict[str, int] = {}
+    unnamed = 0
+    for _cid, _n, na, nm in clusters:
+        if nm:
+            people[nm] = people.get(nm, 0) + int(na)
+        else:
+            unnamed += 1
+
+    # 单张照片上手填的人名（manual_edit）也要能在这里筛到。
+    # 同一张照片如果既有人脸名字又有手填名字，这里会重复计一次——
+    # 数量略有偏差，但比"填了名字却在筛选项里找不到"好得多。
+    con = db_conn()
+    try:
+        rows = con.execute(
+            "SELECT face_names FROM manual_edit "
+            "WHERE face_names IS NOT NULL AND face_names <> ''").fetchall()
+    except sqlite3.OperationalError:
+        rows = []
+    finally:
+        con.close()
+    for (s,) in rows:
+        for n in str(s).replace("，", "、").replace(",", "、").split("、"):
+            n = n.strip()
+            if n:
+                people[n] = people.get(n, 0) + 1
+    return people, unnamed
+
+
+def _has_faces() -> bool:
+    con = db_conn()
+    try:
+        return con.execute("SELECT 1 FROM faces WHERE cluster_id > 0 LIMIT 1"
+                           ).fetchone() is not None
+    except sqlite3.OperationalError:
+        return False
+    finally:
+        con.close()
+
+
+def face_crop_path(asset_id: int, idx: int) -> Path:
+    """人脸小图的位置（stage6_faces.py 生成的 160x160 对齐裁切）。"""
+    return FACES_OUT / f"{asset_id:08d}"[-2:] / f"{asset_id:08d}_{idx}.jpg"
+
+
+def _ok(v) -> bool:
+    """标量非空判断。
+
+    不要用 pd.notna：它对标量要过一遍类型分派，60 张卡片 × 15 个字段
+    就是 900 次调用，实测 0.2 秒；`v == v` 对 nan/NaT 天然为假，
+    同样的量只要 0.002 秒。None 要单独判，因为 None == None 为真。
+    """
+    return v is not None and v == v
+
+
+def fmt_size(mb) -> str:
+    if not _ok(mb):
+        return "-"
+    mb = float(mb)
+    if mb >= 1024:
+        return f"{mb/1024:.2f} GB"
+    return f"{mb:.1f} MB"
+
+
+def fmt_duration(sec) -> str:
+    if not _ok(sec):
+        return "-"
+    sec = float(sec)
+    m, s = divmod(sec, 60)
+    if m >= 60:
+        h, m = divmod(m, 60)
+        return f"{int(h)}:{int(m):02d}:{s:04.1f}"
+    return f"{int(m)}:{s:04.1f}" if m else f"{s:.1f}s"
+
+
+def detail_block(r: dict):
+    """详情面板：一列竖排，每行一个字段。
+
+    为什么接收 dict 而不是 pandas Series：
+    Series 的 r.get(col) 每次都要走一遍索引解析，60 张卡片 900 次访问
+    实测 0.2 秒；换成预先 to_dict('records') 出来的 dict，同样的内容
+    只要 0.002 秒。卡片渲染的整体开销里图片占大头，但这一项是白送的。
+
+    为什么不并成两列 / 不用表格：
+    详情挂在卡片下的 expander 里，宽度本来就窄，两列会把长路径、长描述挤成
+    一列三四个字；表格在窄屏上还会横向滚动，扫一眼根本看不清。
+
+    也不显示图片（缩略图就在卡片上，重复占地方）和分辨率/文件格式
+    （卡片标题行已经写了分辨率，格式对"挑素材"没什么用）。
+    """
+    lines = [f"**文件路径**　`{r['full_path']}`"]
+
+    loc = r["label"]
+    if _ok(loc) and loc:
+        prov = r["prov"]
+        prov = f"（{prov}）" if _ok(prov) and prov and prov != loc else ""
+        gps = ""
+        if _ok(r["gps_lat"]):
+            gps = f"　`{r['gps_lat']:.5f}, {r['gps_lon']:.5f}`"
+        lines.append(f"**GPS 地点**　📍 {loc}{prov}{gps}")
+    elif _ok(r["gps_lat"]):
+        lines.append(f"**GPS 地点**　未识别　`{r['gps_lat']:.5f}, "
+                     f"{r['gps_lon']:.5f}`")
+    else:
+        lines.append("**GPS 地点**　无 GPS 信息")
+
+    ta = r["taken_at"]
+    lines.append(f"**拍摄时间**　{ta:%Y-%m-%d %H:%M:%S}" if _ok(ta)
+                 else "**拍摄时间**　未知")
+
+    if r["kind"] == "video":
+        lines.append(f"**时长**　{fmt_duration(r['duration'])}")
+
+    lines.append(f"**文件大小**　{fmt_size(r['size_mb'])}")
+
+    cam = " ".join(str(x) for x in (r["camera_make"], r["camera_model"])
+                   if _ok(x) and x)
+    exif = []
+    if _ok(r["f_number"]):
+        exif.append(f"f/{r['f_number']:g}")
+    if _ok(r["exposure_time"]):
+        # 0.00102145s 这种数字没人看得懂，摄影师要的是 1/979s
+        et = r["exposure_time"]
+        exif.append(f"1/{round(1 / et)}s" if 0 < et < 1 else f"{et:g}s")
+    if _ok(r["iso"]):
+        exif.append(f"ISO {int(r['iso'])}")
+    if _ok(r["focal_len"]):
+        exif.append(f"{r['focal_len']:g}mm")
+    if cam or exif:
+        lines.append(f"**拍摄参数**　{cam or '未知设备'}"
+                     + (f"　{' · '.join(exif)}" if exif else ""))
+
+    people = r["face_names"]
+    if _ok(people) and people:
+        lines.append(f"**人物**　👤 {people}")
+    elif _ok(r["face_n"]) and r["face_n"]:
+        # 有脸但还没在「人物」页签起名：说清楚，别让用户以为没检测出来
+        lines.append(f"**人物**　检测到 {int(r['face_n'])} 张人脸，尚未命名"
+                     f"（去「👤 人物」页签填写）")
+    elif r["face_scan"] == "fail":
+        lines.append("**人物**　读取失败，下次会重试")
+    elif _ok(r["face_scan"]):
+        lines.append("**人物**　没有检测到人脸")
+    else:
+        lines.append("**人物**　*尚未检测*（跑 `run_faces.bat`）")
+
+    caption = r["caption"]
+    if _ok(caption) and caption:
+        lines.append(f"**中文描述**　{caption}")
+    else:
+        lines.append("**中文描述**　*尚未生成*（可用 `stage5_caption.py --search` 补）")
+
+    # 评分排成一行文本，比表格省 5 行高度，在窄面板里也不会挤
+    parts = []
+    for col, name in SCORE_LABELS.items():
+        v = r[col]
+        parts.append(f"{name} {int(v)}" if _ok(v) else f"{name} -")
+    lines.append("**各项评分**　" + "　｜　".join(parts))
+
+    # 行尾两个空格 = markdown 软换行。分成多个 st.markdown 会把行距拉得很开
+    st.markdown("  \n".join(lines))
+
+    # 尖锐的补充指标：分数看不出"为什么低"时看这几项
+    extra = []
+    if _ok(r["over_ratio"]):
+        extra.append(f"过曝像素 {r['over_ratio']*100:.1f}%")
+    if _ok(r["under_ratio"]):
+        extra.append(f"欠曝像素 {r['under_ratio']*100:.1f}%")
+    if _ok(r["contrast"]):
+        extra.append(f"对比度 {r['contrast']:.0f}")
+    if _ok(r["laplacian_var"]):
+        extra.append(f"锐度 {r['laplacian_var']:.0f}")
+    if _ok(r["horizon_tilt"]):
+        extra.append(f"地平线倾斜 {r['horizon_tilt']:.1f}°")
+    if extra:
+        st.caption("　｜　".join(extra))
+
+
+@st.fragment
+def render_cards(sub: pd.DataFrame, ncol: int, key_prefix: str):
+    """缩略图墙 + 详情折叠 + 勾选框。key 必须带前缀，否则不同页签会抢同一个 widget。
+
+    为什么整个函数包成 fragment：
+    Streamlit 的 st.tabs 会把**所有**页签的内容都执行一遍——"网格浏览"60 张、
+    "按地点分组"又 60 张、"人物"页再 30 张，一共 150 张卡片、366 个 widget。
+    实测每次点击按钮（哪怕只是点个删除）都要整页重绘 3.3 秒，其中图片占
+    46ms/张。包进 fragment 之后，点卡片上的 ✏️/🗑/勾选只重绘这一片卡片区，
+    侧栏筛选、另外两个页签都不动，实测 2.46 秒降到 1.45 秒。
+
+    也因此，弹窗必须在 fragment **内部**调用：放在外面的话，fragment 重绘
+    不会走到 main 末尾那一行，点了按钮弹窗根本不出来。
+    """
+    sel = st.session_state.setdefault("sel", set())
+
+    # 本次会话里刚删掉的要从这里也剔掉：fragment 重绘只跑这个函数，
+    # 不会回到 main() 那段 gone 过滤，sub 参数还是删除前的快照。
+    gone = st.session_state.get("gone") or set()
+    if gone:
+        sub = sub[~sub["id"].isin(gone)]
+
+    def toggle(aid: int):
+        if st.session_state.get(f"{key_prefix}c_{aid}"):
+            sel.add(aid)
+        else:
+            sel.discard(aid)
+
+    # 一次 to_dict 顶 900 次 Series 索引访问。60 张卡片实测 0.2 秒 → 0.002 秒。
+    recs = sub.to_dict("records")
+    _t_img = 0.0
+    _n_img = 0
+    for i in range(0, len(recs), ncol):
+        chunk = recs[i:i + ncol]
+        cols = st.columns(ncol)
+        for c, r in zip(cols, chunk):
+            with c:
+                if r["thumb"]:
+                    _t1 = time.perf_counter()
+                    st.image(r["thumb"], width="stretch")
+                    _t_img += time.perf_counter() - _t1
+                    _n_img += 1
+                else:
+                    st.markdown(
+                        "<div style='height:110px;background:#eee;border-radius:6px;"
+                        "display:flex;align-items:center;justify-content:center;"
+                        "color:#888;font-size:12px'>无缩略图</div>",
+                        unsafe_allow_html=True)
+                scores = " ".join(
+                    f"{tag}{int(r[col])}" if _ok(r[col]) else f"{tag}-"
+                    for tag, col in (("E", "exposure_score"), ("S", "sharpness_score"),
+                                     ("C", "composition_score"), ("V", "vertical_score")))
+                st.markdown(f"**{scores}**　`{r['res']}`")
+                if _ok(r["label"]):
+                    st.caption(f"📍{r['label']}　{str(r['name'])[:18]}")
+                else:
+                    st.caption(str(r["name"])[:26])
+
+                # 一行要放三样东西：勾选 + 改 + 删。卡片只有 200px 宽，
+                # 两个文字按钮必然换行，所以后两个只用图标，鼠标悬浮给完整说明。
+                # 图标按钮**不加** use_container_width：卡片窄的时候列宽可能只有
+                # 34px，撑满会把 emoji 裁掉；让它保持自然宽度（约 40px），
+                # 顶多压到两列之间的 16px 间隙上，看不出来，也不会换行。
+                aid = int(r["id"])
+                c1, c2, c3 = st.columns([1.4, 0.35, 0.35])
+                with c1:
+                    st.checkbox("选入素材篮", key=f"{key_prefix}c_{aid}",
+                                value=aid in sel, on_change=toggle, args=(aid,))
+                with c2:
+                    if st.button("✏️", key=f"{key_prefix}m_{aid}",
+                                 help="修改详情：地名、经纬度、人物、中文描述"):
+                        st.session_state["edit_id"] = aid
+                with c3:
+                    if st.button("🗑", key=f"{key_prefix}d_{aid}",
+                                 help="删除这个素材（逻辑删除，之后可在左侧「已删除」恢复）"):
+                        st.session_state["del_id"] = aid
+                with st.expander("详情"):
+                    detail_block(r)
+
+    if PERF_ON and _n_img:
+        # st.image 是这台机器上最大的一笔单项开销（读文件 + 生成 image proto +
+        # 交给 MediaFileManager），60 张能到两三秒。单独记，别和别的混在一起。
+        dt = _t_img * 1000
+        _PERF["cards_img"] = _PERF.get("cards_img", 0.0) + dt
+        _PERF["cards_n"] = _n_img
+        # 卡片区自己也写一行：fragment 单独重绘（点 ✏️/🗑/勾选）时走不到 main()
+        # 末尾的 perf_flush，不写就查不到这类交互到底花了多久。
+        _perf_write(f"[{datetime.now():%H:%M:%S}] 卡片区（{key_prefix}）"
+                    f" │ {_n_img} 张图共 {dt:.0f}ms（{dt/max(_n_img,1):.0f}ms/张）"
+                    f" │ 卡片 {len(recs)} 个")
+
+    # 弹窗放在 fragment 内部末尾。放进循环里会导致每张卡片各调一次 st.dialog
+    # （同一个弹窗叠 60 层），放在 fragment 外面则根本不会被触发。
+    if st.session_state.get("edit_id"):
+        edit_dialog(int(st.session_state["edit_id"]))
+    if st.session_state.get("del_id"):
+        delete_dialog(int(st.session_state["del_id"]))
+
+
+def copy_files(df_sel: pd.DataFrame, dest: Path, on_progress=None):
+    """把选中的素材复制到本机目录，返回 (成功, 跳过, 失败) 三个列表。
+
+    源文件只读，不做任何改动。重名时加 _1/_2 后缀，不覆盖已有文件
+    （宁可留垃圾，也不能覆盖用户已有的东西）。
+    和 Streamlit 分开是为了能单独测——界面里点按钮没法写断言。
+    """
+    dest.mkdir(parents=True, exist_ok=True)
+    ok, skipped, failed = [], [], []
+    n = max(1, len(df_sel))
+    for i, (_, r) in enumerate(df_sel.iterrows(), 1):
+        src = Path(r["full_path"])
+        if on_progress:
+            on_progress(i / n, f"[{i}/{n}] {r['name']}")
+        if not src.exists():
+            failed.append((str(src), "源文件不存在"))
+            continue
+        target = dest / src.name
+        stem, suf = target.stem, target.suffix
+        k = 1
+        while target.exists():
+            # 已经复制过同一份（大小一致）就直接跳过，重复点按钮不会堆一堆副本
+            if target.stat().st_size == src.stat().st_size:
+                skipped.append(str(src))
+                target = None
+                break
+            target = dest / f"{stem}_{k}{suf}"
+            k += 1
+        if target is None:
+            continue
+        try:
+            shutil.copy2(src, target)
+            ok.append(str(target))
+        except Exception as e:                       # noqa: BLE001
+            failed.append((str(src), str(e)[:120]))
+    return ok, skipped, failed
+
+
+def copy_to_dest(df_sel: pd.DataFrame, dest: Path, write_csv: bool):
+    bar = st.progress(0.0, text="准备复制……")
+    ok, skipped, failed = copy_files(df_sel, dest, bar.progress)
+    bar.empty()
+
+    csv_path = None
+    if write_csv:
+        csv_path = dest / f"选片详情_{datetime.now():%Y%m%d_%H%M%S}.csv"
+        # na_rep="": 不写 nan，Excel 里看到的是空格子，不是一串 nan
+        export_cols(df_sel).to_csv(csv_path, index=False, encoding="utf-8-sig",
+                                   na_rep="")
+    return ok, skipped, failed, csv_path
+
+
+def export_cols(df: pd.DataFrame) -> pd.DataFrame:
+    """给人看的导出表：列名中文，顺序按"从路径找到这条素材"的思路排。"""
+    mapping = {
+        "full_path": "文件路径",
+        "label": "GPS地点",
+        "prov": "省份",
+        "gps_lat": "纬度",
+        "gps_lon": "经度",
+        "ext": "格式",
+        "vcodec": "视频编码",
+        "pix_fmt": "像素格式",
+        "res": "分辨率",
+        "duration": "时长秒",
+        "taken_at": "拍摄时间",
+        "size_mb": "大小MB",
+        "exposure_score": "曝光分",
+        "sharpness_score": "清晰度分",
+        "composition_score": "构图分",
+        "vertical_score": "竖屏友好分",
+        "total_score": "综合分",
+        "camera_model": "相机型号",
+        "caption": "中文描述",
+        "face_names": "人物",
+        "name": "文件名",
+    }
+    cols = [c for c in mapping if c in df.columns]
+    out = df[cols].rename(columns=mapping)
+    if "拍摄时间" in out.columns:
+        out["拍摄时间"] = pd.to_datetime(out["拍摄时间"], errors="coerce").dt.strftime(
+            "%Y-%m-%d %H:%M:%S")
+    if "格式" in out.columns:
+        out["格式"] = out["格式"].astype(str).str.upper()
+    if "视频编码" in out.columns:
+        out["视频编码"] = out["视频编码"].fillna("").astype(str).str.upper()
+    # 原始值是 2.53333333333333 这种，导到 Excel 里一列全是小数尾巴，看着难受
+    for c in ("时长秒", "大小MB", "纬度", "经度"):
+        if c in out.columns:
+            out[c] = pd.to_numeric(out[c], errors="coerce").round(2)
+    return out
+
+
+@st.cache_data(ttl=600, max_entries=8, show_spinner=False)
+def build_csv(fingerprint: str, _f: pd.DataFrame, stamp: str) -> bytes:
+    """把当前筛选结果编成 CSV 字节串，按指纹缓存。
+
+    为什么需要：`st.download_button` 的 data 参数是**渲染时求值**的——每次
+    rerun 都会把几千行 × 17 列整份 to_csv + UTF-8 编码一遍，哪怕用户根本没打算
+    下载。实测这一笔 30–250ms（结果集越大越贵），是每次点按钮的固定开销。
+
+    `fingerprint` 由「行数 + id 序列哈希 + 数据版本号」组成：
+      · id 序列覆盖了「筛出哪些行、什么顺序」
+      · 数据版本号覆盖了「行没变但内容变了」（比如刚保存了手工修改的描述）
+    `_f` 前加下划线，Streamlit 不会拿它参与缓存键（只按指纹命中）。
+
+    `stamp` 是当天的日期，进键里是为了让文件名里的日期和内容对得上。
+    """
+    return export_cols(_f).to_csv(index=False, na_rep="").encode("utf-8-sig")
+
+
+def csv_fingerprint(f: pd.DataFrame, ver: int) -> str:
+    h = hashlib.blake2b(b"", digest_size=8)
+    h.update(str(ver).encode())
+    h.update(str(len(f)).encode())
+    h.update(np.asarray(f["id"].to_numpy(), dtype="int64").tobytes())
+    return h.hexdigest()
+
+
+@st.cache_data(ttl=120)
+def score_quantiles(ver: int, gone_key: tuple, _df: pd.DataFrame) -> dict:
+    """每项评分的全库 50/75/90 分位，给侧栏滑条的 help 文案用。
+
+    只依赖全库数据（不依赖筛选），所以按 ver 缓存即可。`gone_key` 是本次会话
+    刚删掉的 id 列表——它已经让 df 少了几行，必须进键，否则删完素材后会拿到
+    按旧行数算的统计量。`_df` 是下划线参数，不参与缓存键，否则每次 rerun
+    都要对 3.9 万行 × 43 列做一次 DataFrame 哈希，比省下来的计算还慢。
+    """
+    out = {}
+    for col in SCORE_LABELS:
+        if col not in _df:
+            continue
+        s = _df[col].dropna()
+        out[col] = tuple(float(x) for x in s.quantile([0.5, 0.75, 0.9])) if len(s) else None
+    return out
+
+
+@st.cache_data(ttl=120)
+def dir_grouping(ver: int, gone_key: tuple, depth: int, _df: pd.DataFrame):
+    """目录分组列 + 各目录素材数。depth=1/2/3 对应路径的层级。
+
+    返回 (gcol, counts)：gcol 是与 df 同索引的 Series（过滤时按索引对齐用），
+    counts 是 value_counts 的降序结果（喂给侧栏多选）。
+
+    **gone_key 必须进缓存键**：df 已经被「本次会话刚删掉的」剔过一轮，行数
+    和索引都变了。只按 (ver, depth) 缓存的话，删完素材这一下会拿到长度对不上的
+    旧 gcol，`mask &= gcol.reindex(...)` 直接错位——筛选结果会莫名少一堆。
+    """
+    key = "p1" if depth == 1 else "p2"
+    if depth < 3:
+        # 目录名拼上 root，避免 PHOTOS/Pictures 和 MACBOOK/Pictures 混在一起
+        gcol = _df["root"] + "\\" + _df[key].fillna("").str.replace("/", "\\")
+    else:
+        gcol = _df["root"] + "\\" + _df["rel_path"].str.rsplit(
+            "/", n=1).str[0].fillna("").str.replace("/", "\\")
+    gcol = gcol.where(gcol.str.count("\\\\") > 0, _df["root"])
+    return gcol, gcol.value_counts()
+
+
+def write_with_retry(fn, tries: int = 10, wait: float = 0.6):
+    """写库失败就重试几次。
+
+    为什么 busy_timeout=30s 还不够：后台在跑人脸检测/建向量，WAL 超过 1000 页
+    会自动 checkpoint，那一刻要拿排他锁——这种情况下 SQLite 是**立即**返回
+    SQLITE_BUSY 的，不受 busy_timeout 保护。用户点一下「保存」就吃一坨红字。
+    """
+    for i in range(tries):
+        try:
+            return fn()
+        except sqlite3.OperationalError as e:
+            msg = str(e).lower()
+            if ("locked" not in msg and "busy" not in msg) or i == tries - 1:
+                raise
+            time.sleep(wait)
+    return None
+
+
+# ---------------------------------------------------------------- 逻辑删除
+# 单独一张表，不碰 assets。理由和 manual_edit 一样：assets 是采集脚本的地盘，
+# 每天 update_daily.bat 都会重写它。而且用户想恢复的时候，只要把这行删掉就行，
+# NAS 上的原文件从头到尾没被动过一次（这是本项目的铁律）。
+def ensure_hidden_table(con):
+    con.execute("""CREATE TABLE IF NOT EXISTS hidden_asset (
+        asset_id INTEGER PRIMARY KEY,
+        name TEXT,
+        hidden_at TEXT)""")
+    con.commit()
+
+
+def hidden_ids() -> set[int]:
+    """被标记删除的素材 id。读不出来（表还没建）就当没有。"""
+    con = db_conn()
+    try:
+        rows = con.execute("SELECT asset_id FROM hidden_asset").fetchall()
+        return {int(r[0]) for r in rows}
+    except sqlite3.OperationalError:
+        return set()
+    finally:
+        con.close()
+
+
+def hide_asset(asset_id: int):
+    """标记为已删除。只写这张表，不动索引记录、不动文件。"""
+    con = db_conn()
+    try:
+        row = con.execute("SELECT name FROM assets WHERE id=?", (asset_id,)).fetchone()
+    finally:
+        con.close()
+    name = row[0] if row else None
+
+    def _do():
+        con = db_conn()
+        try:
+            ensure_hidden_table(con)
+            con.execute("INSERT OR REPLACE INTO hidden_asset(asset_id, name, hidden_at) "
+                        "VALUES (?,?,?)",
+                        (asset_id, name,
+                         datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
+            con.commit()
+        finally:
+            con.close()
+
+    write_with_retry(_do)
+    return name
+
+
+def unhide_assets(ids) -> int:
+    ids = [int(i) for i in ids]
+    if not ids:
+        return 0
+
+    def _do():
+        con = db_conn()
+        try:
+            ensure_hidden_table(con)
+            n = 0
+            for chunk_start in range(0, len(ids), 500):
+                part = ids[chunk_start:chunk_start + 500]
+                n += con.execute(
+                    "DELETE FROM hidden_asset WHERE asset_id IN "
+                    f"({', '.join('?' * len(part))})", part).rowcount
+            con.commit()
+            return n
+        finally:
+            con.close()
+
+    return write_with_retry(_do)
+
+
+@st.cache_data(ttl=120)
+def load_hidden(ver: int = 0) -> pd.DataFrame:
+    """侧栏「已删除」列表。ver 就是 hidden_ver()，删除/恢复后把它 +1 强制重读。"""
+    con = db_conn()
+    try:
+        return pd.read_sql_query(
+            """SELECT h.asset_id, h.hidden_at,
+                      COALESCE(a.name, h.name) AS name, a.full_path
+               FROM hidden_asset h LEFT JOIN assets a ON a.id = h.asset_id
+               ORDER BY h.hidden_at DESC""", con)
+    except sqlite3.OperationalError:
+        return pd.DataFrame(columns=["asset_id", "hidden_at", "name", "full_path"])
+    finally:
+        con.close()
+
+
+# ---------------------------------------------------------------- 手工修改
+# 为什么不直接 UPDATE assets / geo：
+# 这三张表都是「能重算」的派生数据（geo 每次跑 build_geo.py 重建，
+# caption 会被 stage5 覆盖，faces 每次聚类重写）。用户手工填的东西一旦写进
+# 这些表，下次跑批就被冲掉了。所以单独存一张 manual_edit，读的时候盖在上面。
+MANUAL_COLS = ("label", "gps_lat", "gps_lon", "face_names", "caption")
+
+
+def ensure_manual_table(con):
+    con.execute("""CREATE TABLE IF NOT EXISTS manual_edit (
+        asset_id INTEGER PRIMARY KEY,
+        label TEXT, gps_lat REAL, gps_lon REAL,
+        face_names TEXT, caption TEXT,
+        updated_at TEXT)""")
+    con.commit()
+
+
+def current_values(asset_id: int) -> dict:
+    """弹窗的初始值：手工改过的优先，其次是自动算出来的。"""
+    con = db_conn()
+    try:
+        ensure_manual_table(con)
+        a = con.execute("SELECT gps_lat, gps_lon FROM assets WHERE id=?",
+                        (asset_id,)).fetchone() or (None, None)
+        lat, lon = a
+        # 描述在 captions 表（c.caption），不在 assets 里；没跑过 stage5 时表可能不存在
+        try:
+            caption = con.execute("SELECT caption FROM captions WHERE asset_id=?",
+                                  (asset_id,)).fetchone()
+            caption = caption[0] if caption else None
+        except sqlite3.OperationalError:
+            caption = None
+        g = con.execute("""
+            SELECT g.label FROM geo g JOIN assets a
+              ON ROUND(a.gps_lat, 2) = g.lat_r AND ROUND(a.gps_lon, 2) = g.lon_r
+            WHERE a.id = ?""", (asset_id,)).fetchone()
+        names = con.execute(
+            "SELECT GROUP_CONCAT(name, '、') FROM faces "
+            "WHERE asset_id=? AND name IS NOT NULL AND name <> ''",
+            (asset_id,)).fetchone()[0]
+        m = con.execute("SELECT label, gps_lat, gps_lon, face_names, caption "
+                        "FROM manual_edit WHERE asset_id=?", (asset_id,)).fetchone()
+    finally:
+        con.close()
+
+    cur = {"label": g[0] if g else None, "gps_lat": lat, "gps_lon": lon,
+           "face_names": names, "caption": caption}
+    # 手工表里非空的字段覆盖上去
+    if m:
+        for k, v in zip(MANUAL_COLS, m):
+            if v is not None and v != "":
+                cur[k] = v
+    return cur
+
+
+def diff_fields(cur: dict, new: dict) -> dict:
+    """只有真的变了才记下来。
+
+    如果没变化的字段也写进 manual_edit，这张照片以后就永久"锁死"了——
+    重跑地名解析、重新生成描述都改不动它。所以只记差异。
+    空值（没填）一律跳过，对应需求里的"填写了哪些就更新哪些"。
+    """
+    out = {}
+    for k in MANUAL_COLS:
+        nv = new.get(k)
+        if nv is None:
+            continue
+        if isinstance(nv, str):
+            nv = nv.strip()
+            if not nv:
+                continue
+        cv = cur.get(k)
+        if k in ("gps_lat", "gps_lon"):
+            if cv is None or abs(float(nv) - float(cv)) > 1e-6:
+                out[k] = float(nv)
+        elif str(nv) != str(cv or "").strip():
+            out[k] = str(nv)
+    return out
+
+
+def save_manual(asset_id: int, values: dict) -> dict:
+    """把改动写进 manual_edit（只写传进来的那些列），返回实际写入的字段。"""
+    cur = current_values(asset_id)
+    changes = diff_fields(cur, values)
+    if not changes:
+        return {}
+    cols = list(changes)
+    sql = (f"INSERT INTO manual_edit (asset_id, {', '.join(cols)}, updated_at) "
+           f"VALUES (?, {', '.join('?' * len(cols))}, ?) "
+           f"ON CONFLICT(asset_id) DO UPDATE SET "
+           + ", ".join(f"{c}=excluded.{c}" for c in cols)
+           + ", updated_at=excluded.updated_at")
+    args = [asset_id, *[changes[c] for c in cols],
+            datetime.now().strftime("%Y-%m-%d %H:%M:%S")]
+
+    def _do():
+        con = db_conn()
+        try:
+            ensure_manual_table(con)
+            con.execute(sql, args)
+            con.commit()
+        finally:
+            con.close()
+
+    write_with_retry(_do)
+    return changes
+
+
+@st.dialog("确认删除")
+def delete_dialog(asset_id: int):
+    """点卡片上的 🗑 弹出来的确认框。
+
+    删了之后就再也搜不到、筛不出、复制不到了，所以必须先看一眼文件名和路径
+    再点确认——卡片上的缩略图很小，很容易点错行。
+    """
+    con = db_conn()
+    try:
+        row = con.execute("SELECT name, full_path FROM assets WHERE id=?",
+                          (asset_id,)).fetchone()
+    finally:
+        con.close()
+    if not row:
+        st.error("这条素材不在库里了")
+        return
+    name, full_path = row
+
+    st.markdown(f"**{name}**")
+    st.caption(full_path)
+    st.warning("删除后这条素材不会再出现在任何检索结果里。", icon="🗑")
+    st.caption("只是逻辑删除：NAS 上的原文件和索引记录都不动，"
+               "之后可以在左侧「🗑 已删除」里选回来。")
+
+    c1, c2 = st.columns(2)
+    if c1.button("确认删除", type="primary", use_container_width=True,
+                 key=f"delok_{asset_id}"):
+        hide_asset(asset_id)
+        st.session_state["sel"].discard(asset_id)
+        # 只顶「已删除」列表的缓存，不动 data_ver：
+        # 动了就要重读 3.9 万行（约 1 秒），点确认到卡片消失得等一秒多。
+        # 大表的缓存留着，用 gone 这个内存集合把这一条剔掉即可。
+        st.session_state["hidden_ver"] = hidden_ver() + 1
+        st.session_state.setdefault("gone", set()).add(asset_id)
+        st.session_state.pop("del_id", None)
+        st.session_state["edit_toast"] = f"已删除：{name}"
+        st.rerun()
+    if c2.button("取消", use_container_width=True, key=f"delno_{asset_id}"):
+        st.session_state.pop("del_id", None)
+        st.rerun()
+
+
+@st.dialog("修改详情", width="large")
+def edit_dialog(asset_id: int):
+    """点卡片上的「修改详情」弹出来的窗口。
+
+    留空的项不会改。全部留空直接保存 = 什么都不做（不会把当前值固化下来）。
+    """
+    cur = current_values(asset_id)
+    con = db_conn()
+    try:
+        row = con.execute("SELECT name, full_path FROM assets WHERE id=?",
+                          (asset_id,)).fetchone()
+    finally:
+        con.close()
+    if not row:
+        st.error("这条素材不在库里了")
+        return
+    name, full_path = row
+
+    st.caption(f"{name}　·　{full_path}")
+
+    with st.form(f"edit_form_{asset_id}"):
+        label = st.text_input(
+            "位置（只填地名，省市会自动丢掉）", value=cur.get("label") or "",
+            placeholder="例如：老家院子 / 北京 / 西湖",
+            help="填了就会显示这个地名，不再用 GPS 反查出来的城市名。")
+        c1, c2 = st.columns(2)
+        lat = c1.number_input(
+            "纬度", min_value=-90.0, max_value=90.0,
+            value=None if cur.get("gps_lat") is None else float(cur["gps_lat"]),
+            format="%.5f",
+            help="改坐标时建议把上面的地名也填上，否则地名还是按原坐标算的。")
+        lon = c2.number_input(
+            "经度", min_value=-180.0, max_value=180.0,
+            value=None if cur.get("gps_lon") is None else float(cur["gps_lon"]),
+            format="%.5f")
+        who = st.text_input(
+            "人物", value=cur.get("face_names") or "",
+            placeholder="多个人用、隔开，例如：张伟、李娜",
+            help="只改这一张。整组人都改请用「👤 人物」页签。")
+        cap = st.text_area(
+            "中文描述", value=cur.get("caption") or "", height=130,
+            placeholder="这张照片/视频里是什么")
+
+        st.caption("只保存你改动过的项；留空等于不改。")
+        b1, b2 = st.columns([1, 1])
+        ok = b1.form_submit_button("保存", type="primary", use_container_width=True)
+        cancel = b2.form_submit_button("取消", use_container_width=True)
+
+    if cancel:
+        st.session_state.pop("edit_id", None)
+        st.rerun()
+    if ok:
+        changes = save_manual(asset_id, {
+            "label": label, "gps_lat": lat, "gps_lon": lon,
+            "face_names": who, "caption": cap})
+        if not changes:
+            st.warning("没有改动，什么都没保存。")
+            return
+        # WAL 模式下主库 mtime 不一定变，手动顶一格缓存版本，否则列表还是旧值
+        st.session_state["data_ver"] = data_ver() + 1
+        st.session_state.pop("edit_id", None)
+        cn = {"label": "位置", "gps_lat": "纬度", "gps_lon": "经度",
+              "face_names": "人物", "caption": "描述"}
+        st.session_state["edit_toast"] = "已保存：" + "、".join(
+            cn.get(c, c) for c in changes)
+        st.rerun()
+
+
+def main():
+    if not DB.exists():
+        st.error("索引库不存在，请先运行 stage1_collect.py")
+        return
+    # 注意这条计时的含义：load 有 @st.cache_data，缓存命中时函数体**不执行**，
+    # 但 st.cache_data 命中后还要把结果反序列化一份新的 DataFrame（3.9 万行 × 43 列），
+    # 这笔拷贝是每个 rerun 的固定成本。所以这里量的是"拿数据"的真实代价，
+    # 不是 SQL 的代价——想分开看就对照日志里 load_sql 那条。
+    with perf("load", warn_ms=150):
+        df = load(data_ver())
+    # 本次会话里刚删掉的（缓存还没过期，库里那条还在），从内存里剔掉
+    gone = st.session_state.get("gone") or set()
+    if gone:
+        df = df[~df["id"].isin(gone)].reset_index(drop=True)
+    if df.empty:
+        # 区分"库里真没数据"和"被自己删光了"，不然会误以为索引坏了
+        if hidden_ids():
+            st.info("所有素材都已被标记为删除。左侧「🗑 已删除」里可以恢复。")
+        else:
+            st.warning("索引库为空，请先运行阶段 1 采集")
+        return
+    st.session_state.setdefault("sel", set())
+
+    st.sidebar.title("🎬 素材筛选")
+
+    # 侧栏的这些统计量（分位数、省份/目录的计数）每次 rerun 都在全库 3.9 万行上
+    # 重算一遍，但它们**只依赖全库数据、和筛选条件无关**。拖滑条、翻页、切页签
+    # 时这些数字根本不会变，纯属重复劳动。按 data_ver 缓存起来。
+    # 参数用 _df（下划线开头，Streamlit 不拿它算缓存键），避免每次都对
+    # 3.9 万行 × 43 列的 DataFrame 做哈希——那比省下的计算还贵。
+    # 缓存键里必须带上 gone：用户刚删掉的素材已经从 df 里剔出去了（行数变少），
+    # 只按 data_ver 缓存的话，删完这一下会拿到「按旧行数算出来的」目录列，
+    # 长度对不上，后面的索引对齐就全错位了。gone 一般只有个位数，很便宜。
+    gone_key = tuple(sorted(gone))
+    quantiles = score_quantiles(data_ver(), gone_key, df)
+
+    def ref(col: str) -> str:
+        """把分位数翻成人话，让滑条上的数字有意义（否则用户不知道 60 分算严还是松）。"""
+        q = quantiles.get(col)
+        if not q:
+            return "暂无评分数据"
+        q50, q75, q90 = q
+        return (f"全库参考：中位数 {q50:.0f} 分"
+                f" ｜ 前 25% 需 ≥{q75:.0f} 分 ｜ 前 10% 需 ≥{q90:.0f} 分")
+
+    with st.sidebar.expander("内容", expanded=True):
+        kinds = st.multiselect("类型", ["photo", "raw", "live", "video"],
+                               default=["photo", "video"])
+        sem = st.text_input("语义搜索（用中文描述画面）", "",
+                            placeholder="例如：海边日落 逆光 沙滩",
+                            help="这里走向量比对，搜的是画面内容。"
+                                 "要按人名找照片请用下面的「人物」筛选。")
+        sem_topk = st.slider("语义搜索取前 N 条", 50, 2000, 300, step=50)
+        kw = st.text_input("关键词（文件名/描述/人名）", "",
+                           placeholder="例如：2024 或 张伟",
+                           help="在文件名、中文描述、OCR 文字、人物名字里做字面匹配。")
+
+    # 「人物」独立成块：名字没填之前也显示，否则用户根本不知道有这个筛选
+    with st.sidebar.expander("人物", expanded=True):
+        people, unnamed = face_people()
+        if people:
+            who = st.multiselect(
+                "按人名筛选", list(people),
+                format_func=lambda p: f"{p}（{people[p]:,}）",
+                help="名字在「👤 人物」页签里填，填完这里就能选。")
+        else:
+            who = []
+        if unnamed:
+            st.caption(f"还有 {unnamed} 组人脸没起名字 → 打开「👤 人物」页签填写")
+        if not people and not unnamed:
+            st.caption("还没有人脸数据。跑一次 `run_faces.bat` 就有了。")
+
+    with st.sidebar.expander("地理信息", expanded=True):
+        has_label = df["label"].notna()
+        if has_label.any():
+            provs = (df.loc[has_label, "prov"].value_counts())
+            pick_prov = st.multiselect(
+                "省份 / 地区", list(provs.index),
+                format_func=lambda p: f"{p}（{int(provs[p]):,}）")
+            sub = df[has_label & df["prov"].isin(pick_prov)] if pick_prov else df
+            locs = sub.loc[sub["label"].notna(), "label"].value_counts()
+            pick_loc = st.multiselect(
+                "地点", list(locs.index),
+                format_func=lambda p: f"{p}（{int(locs[p]):,}）",
+                help="只按城市归并（约 10 公里精度）。先选省再选地点，列表会跟着收窄。")
+            st.caption(f"共 {len(locs):,} 个地点有照片")
+        else:
+            pick_prov, pick_loc = [], []
+            st.caption("还没有 GPS 数据")
+        no_gps = st.checkbox("只看没有 GPS 的", value=False)
+        has_gps = st.checkbox("只看有 GPS 的", value=False)
+
+    with st.sidebar.expander("文件路径", expanded=False):
+        depth = st.radio("层级", [1, 2, 3], horizontal=True, index=0,
+                         format_func=lambda d: f"{d} 级")
+        # 目录分组列在 3.9 万行上做字符串拼接 + 计数，每次 rerun 要几十毫秒，
+        # 但它只依赖全库和「层级」这一个选项，跟筛选条件无关 → 缓存。
+        gcol, counts = dir_grouping(data_ver(), gone_key, depth, df)
+        pick_dir = st.multiselect(
+            "目录", list(counts.index),
+            format_func=lambda d: f"{d}（{int(counts[d]):,}）",
+            help="选择后只显示这些目录下的文件，可多选。")
+        path_like = st.text_input("路径包含", "", placeholder="例如 2024\\06")
+
+    with st.sidebar.expander("画质门槛", expanded=False):
+        min_exp = st.slider("曝光最低分", 0, 100, 40, help=ref("exposure_score"))
+        min_sharp = st.slider("清晰度最低分", 0, 100, 30, help=ref("sharpness_score"))
+        min_comp = st.slider("构图最低分", 0, 100, 0, help=ref("composition_score"))
+        min_vert = st.slider("竖屏友好最低分", 0, 100, 0, help=ref("vertical_score"))
+        no_blowout = st.checkbox("排除大面积过曝（>8% 像素）", value=False)
+        min_side = st.selectbox("最小短边", [0, 720, 1080, 1440, 2160],
+                                index=1,
+                                format_func=lambda v: "不限" if v == 0 else f"{v}p")
+
+    with st.sidebar.expander("时间与时长", expanded=False):
+        tmin, tmax = df["taken_at"].dropna().min(), df["taken_at"].dropna().max()
+        if pd.notna(tmin) and pd.notna(tmax):
+            dr = st.date_input("拍摄日期区间",
+                               value=(tmin.date(), tmax.date()),
+                               min_value=tmin.date(), max_value=tmax.date())
+        else:
+            dr = None
+        dmin = st.number_input("最短时长（秒）", 0.0, 7200.0, 0.0, step=1.0)
+        dmax = st.number_input("最长时长（秒）", 0.0, 72000.0, 0.0, step=10.0)
+
+    with st.sidebar.expander("排序", expanded=False):
+        sort_by = st.selectbox("排序字段",
+                               ["total_score", "exposure_score", "sharpness_score",
+                                "composition_score", "vertical_score", "taken_at", "bytes"],
+                               index=0)
+        desc = st.radio("方向", ["降序", "升序"], horizontal=True) == "降序"
+
+    # 已删除（逻辑删除）：平时收起，点错删了要能改回来
+    hid = load_hidden(hidden_ver())
+    with st.sidebar.expander(f"🗑 已删除（{len(hid)}）", expanded=False):
+        if hid.empty:
+            st.caption("还没删过素材。删除只是标记隐藏，NAS 上的原文件一个字节都不动。")
+        else:
+            st.caption("这里只标记隐藏，原文件和索引记录都还在。选回来就能恢复。")
+            hlabels = {int(r.asset_id): f"{r.name}　{str(r.hidden_at)[:16]}"
+                       for r in hid.itertuples()}
+            pick_hid = st.multiselect("选择要恢复的素材", list(hlabels),
+                                      format_func=lambda i: hlabels.get(i, str(i)))
+            b1, b2 = st.columns(2)
+            if b1.button("恢复选中的", use_container_width=True,
+                         disabled=not pick_hid,
+                         key="unhide_pick"):
+                n = unhide_assets(pick_hid)
+                st.session_state["hidden_ver"] = hidden_ver() + 1
+                st.session_state.setdefault("gone", set()).difference_update(
+                    int(i) for i in pick_hid)
+                st.session_state["edit_toast"] = f"已恢复 {n} 个素材"
+                st.rerun()
+            if b2.button("全部恢复", use_container_width=True,
+                         key="unhide_all"):
+                n = unhide_assets(list(hlabels))
+                st.session_state["hidden_ver"] = hidden_ver() + 1
+                st.session_state["gone"] = set()
+                st.session_state["edit_toast"] = f"已恢复 {n} 个素材"
+                st.rerun()
+
+    # ---- 语义搜索：先算出相似度，稍后和其他条件一起过滤
+    sem_series = None
+    if sem.strip():
+        vids, vmat = load_vectors(DB.stat().st_mtime)
+        if vids is None:
+            st.sidebar.warning("向量索引还没建好（阶段 4 未完成），当前按关键词筛。")
+        else:
+            sims = semantic_scores(sem.strip(), vids, vmat)
+            if sims is None:
+                st.sidebar.warning("语义模型未就绪，当前按关键词筛。")
+            else:
+                sem_series = sims.nlargest(sem_topk)
+
+    # ---- 过滤
+    # 关键点：**累积一个布尔掩码，最后只切一次**。
+    # 原来写法是 `f = f[mask]` 十来次，每次都在 3.9 万行 × 43 列上复制一份新
+    # DataFrame，实测 87–106ms，其中绝大部分是这些无谓的复制。改成对**列**
+    # 做布尔运算（只产生一个 3.9 万长度的 bool Series），最后 `df[mask]` 一次成型。
+    # 条件本身没有变，只是把"逐个缩小表"换成"先算集合再取子集"。
+    _t_filter = time.perf_counter()
+    mask = pd.Series(True, index=df.index)
+
+    if sem_series is not None:
+        mask &= df["id"].isin(sem_series.index)
+    if kinds:
+        mask &= df["kind"].isin(kinds)
+    if kw:
+        k = kw.strip()
+        hit = df["name"].str.contains(k, case=False, na=False, regex=False)
+        for col in ("caption", "tags", "ocr_text", "face_names"):
+            if col in df:
+                hit |= df[col].fillna("").str.contains(
+                    k, case=False, na=False, regex=False)
+        hit |= df["full_path"].str.contains(k, case=False, na=False, regex=False)
+        mask &= hit
+    if who:
+        # 原来是对每行 apply（lambda 里再 split），3.9 万行要一百多毫秒。
+        # face_names 是 GROUP_CONCAT 出来的「张三、李四」，用带分隔符边界的
+        # 正则一次匹配全部人名，既快又不会把「张三」误命中「张三丰」。
+        fn = df["face_names"].fillna("")
+        pat = "|".join(rf"(?:^|、){re.escape(w)}(?:、|$)" for w in who)
+        mask &= fn.str.contains(pat, regex=True, na=False)
+    if pick_prov:
+        mask &= df["prov"].isin(pick_prov)
+    if pick_loc:
+        mask &= df["label"].isin(pick_loc)
+    if has_gps:
+        mask &= df["gps_lat"].notna()
+    if no_gps:
+        mask &= df["gps_lat"].isna()
+    if pick_dir:
+        mask &= gcol.reindex(df.index).isin(pick_dir).fillna(False)
+    if path_like.strip():
+        mask &= df["full_path"].str.contains(path_like.strip(), case=False,
+                                             na=False, regex=False)
+    mask &= df["exposure_score"].fillna(0) >= min_exp
+    mask &= df["sharpness_score"].fillna(0) >= min_sharp
+    mask &= df["composition_score"].fillna(0) >= min_comp
+    mask &= df["vertical_score"].fillna(0) >= min_vert
+    if no_blowout:
+        mask &= df["over_ratio"].fillna(0) <= 0.08
+    if min_side:
+        # 短边 = 宽高取小；用短边而不是宽度，是因为竖拍视频的 width 反而更小
+        side = df[["width", "height"]].fillna(0).min(axis=1)
+        mask &= side >= min_side
+    if dr and isinstance(dr, tuple) and len(dr) == 2:
+        mask &= (df["taken_at"].dt.date >= dr[0]) & (df["taken_at"].dt.date <= dr[1])
+    if dmin:
+        mask &= df["duration"].fillna(0) >= dmin
+    if dmax:
+        mask &= df["duration"].fillna(1e9) <= dmax
+
+    f = df[mask]
+    if sem_series is not None:
+        # 只有真的做语义搜索时才需要多一列相似度，才需要一份可写的副本
+        f = f.copy()
+        f["sim"] = f["id"].map(sem_series)
+
+    if PERF_ON:
+        _PERF["filter"] = (time.perf_counter() - _t_filter) * 1000
+
+    _t_sort = time.perf_counter()
+    if sem_series is not None:
+        f = f.sort_values("sim", ascending=False, na_position="last")
+    else:
+        f = f.sort_values(sort_by, ascending=not desc, na_position="last")
+    if PERF_ON:
+        _PERF["sort"] = (time.perf_counter() - _t_sort) * 1000
+
+    # ---- 概览
+    c1, c2, c3, c4, c5 = st.columns(5)
+    c1.metric("筛选结果", f"{len(f):,}")
+    c2.metric("占全库", f"{len(f)/max(1,len(df))*100:.1f}%")
+    c3.metric("总体积", f"{f['size_mb'].sum()/1024:.1f} GB")
+    c4.metric("涉及地点", f"{f['label'].nunique():,}")
+    c5.metric("已选", f"{len(st.session_state['sel']):,}")
+    if sem_series is not None:
+        st.caption(f"语义搜索：『{sem.strip()}』 · 按相似度排序 · "
+                   f"其中 {(f['label'].notna()).sum():,} 条有 GPS 地点")
+    else:
+        st.caption("卡片下方 E=曝光 S=清晰 C=构图 V=竖屏友好 · 勾选后方可在「已选素材」页签批量复制")
+
+    # 有人脸数据时才显示「人物」页签，否则摆一个空页签只会让人以为坏了
+    has_faces = _has_faces()
+    tab_names = ["🖼 网格浏览", "📍 按地点分组", "🧺 已选素材"] + (
+        ["👤 人物"] if has_faces else [])
+
+    # 不用 st.tabs：它会把每个页签的内容都执行一遍（150 张卡片、366 个 widget，
+    # 实测 5 秒），哪怕用户只看第一个。改用 segmented_control 做页签条，
+    # 下面只渲染选中的那一个——首屏 5.2 秒 → 约 1.5 秒。
+    # 代价是页签条样式和真 tabs 略有差别，但换来的响应速度值这个价。
+    cur_tab = st.segmented_control(
+        "页签", tab_names, default=tab_names[0],
+        key="main_tab", label_visibility="collapsed")
+    cur_tab = cur_tab or tab_names[0]
+
+    page_size = 60
+    if cur_tab == tab_names[0]:
+        total_pages = max(1, (len(f) + page_size - 1) // page_size)
+        if total_pages > 1:
+            page = st.number_input(f"页码（共 {total_pages} 页）", 1, total_pages, 1,
+                                   key="page")
+        else:
+            page = 1
+        show = f.iloc[(page - 1) * page_size: page * page_size]
+        # download_button 的 data 参数是**在渲染时就要求值**的：每次 rerun 都会
+        # 把当前筛选结果整份 to_csv + 编码成 bytes，哪怕用户根本不点下载。
+        # 筛选结果几千行时这一笔能吃掉两三百毫秒，所以单独埋点盯着。
+        _t_exp = time.perf_counter()
+        st.download_button(
+            "⬇ 导出当前筛选结果（CSV）",
+            build_csv(csv_fingerprint(f, data_ver()), f, date.today().isoformat()),
+            file_name=f"选片清单_{date.today()}.csv", mime="text/csv")
+        if PERF_ON:
+            _PERF["export"] = (time.perf_counter() - _t_exp) * 1000
+        render_cards(show, 5, "g")
+
+    elif cur_tab == tab_names[1]:
+        if f["label"].isna().all():
+            st.info("当前结果里没有带 GPS 地点的素材。")
+        else:
+            grp = (f.dropna(subset=["label"])
+                    .groupby("label", sort=False)
+                    .agg(n=("id", "size"), mb=("size_mb", "sum"))
+                    .sort_values("n", ascending=False))
+            st.markdown(f"**按地点分类：{len(grp)} 个地点，"
+                        f"{int(grp['n'].sum()):,} 个素材**")
+            summary = pd.DataFrame({
+                "地点": grp.index,
+                "素材数": grp["n"].astype(int).values,
+                "体积GB": (grp["mb"] / 1024).round(2).values,
+            })
+            st.dataframe(summary, width="stretch", height=210)
+            # 只渲染选中的那个地点：把所有地点的卡片都渲染出来会让页面卡死
+            # （expander 里的内容即使折叠着也会被执行）
+            lab_pick = st.selectbox("选择地点查看素材", list(grp.index),
+                                    format_func=lambda p: f"📍 {p}（{int(grp.loc[p,'n']):,}）")
+            g = f[f["label"] == lab_pick]
+            st.caption(f"📍 {lab_pick} · {len(g):,} 个（按当前排序显示前 60 个）")
+            render_cards(g.head(60), 6, f"geo{lab_pick}")
+
+    elif cur_tab == tab_names[2]:
+        sel = st.session_state["sel"]
+        if not sel:
+            st.info("还没选素材。在「网格浏览」里勾选卡片下方的「选入素材篮」。")
+        else:
+            dfs = df[df["id"].isin(sel)].copy()
+            dfs["_order"] = dfs["id"].map({v: i for i, v in enumerate(sorted(sel))})
+            dfs = dfs.sort_values("_order")
+            st.markdown(f"**已选 {len(dfs):,} 个 · 合计 {dfs['size_mb'].sum():,.1f} MB**")
+            st.dataframe(export_cols(dfs), width="stretch", height=280)
+
+            cc1, cc2 = st.columns([2, 1])
+            with cc1:
+                dest = st.text_input("复制到本机目录", DEFAULT_DEST,
+                                     help="可以填任何本机路径或网络路径。目录不存在会自动创建。")
+                write_csv = st.checkbox("同时导出 CSV 详情到该目录", value=True)
+            with cc2:
+                st.write("　")
+                if st.button("📥 复制选中的素材", type="primary"):
+                    try:
+                        ok, skipped, failed, csvp = copy_to_dest(
+                            dfs, Path(dest).expanduser(), write_csv)
+                    except Exception as e:          # noqa: BLE001
+                        st.error(f"复制失败：{e}")
+                    else:
+                        st.success(f"完成：复制 {len(ok)} 个，跳过已存在 {len(skipped)} 个，"
+                                   f"失败 {len(failed)} 个 → `{dest}`")
+                        if csvp:
+                            st.caption(f"详情清单：`{csvp.name}`")
+                        if failed:
+                            st.warning("失败清单：\n" + "\n".join(
+                                f"- `{p}` — {err}" for p, err in failed[:10]))
+            if st.button("清空素材篮"):
+                st.session_state["sel"] = set()
+                # 光清 set 不够：checkbox 自己的 widget state 还是勾着的，
+                # 下次渲染会把它当成"仍然选中"。必须把 c_ 开头的 widget 键一起删掉。
+                for k in [k for k in st.session_state if "c_" in str(k)]:
+                    del st.session_state[k]
+                st.rerun()
+
+    if has_faces and cur_tab == tab_names[3]:
+        if True:
+            clusters, reps = face_clusters(data_ver())
+            named = sum(1 for c in clusters if c[3])
+            st.markdown(f"**识别出 {len(clusters):,} 个人**，已命名 {named:,} 个。"
+                        f"填名字 → 保存，之后就能在左侧「人物」里按名字筛照片。")
+            if not named:
+                st.info("先从上到下给认识的人填名字。名字存进索引库，下次打开还在。"
+                        "不认识的人可以留空，不影响其他功能。")
+
+            per_page = 24
+            n_pages = max(1, (len(clusters) + per_page - 1) // per_page)
+            pg = 1
+            if n_pages > 1:
+                pg = st.number_input(f"页码（共 {n_pages} 页）", 1, n_pages, 1,
+                                     key="people_page")
+            chunk = clusters[(pg - 1) * per_page: pg * per_page]
+
+            with st.form("name_faces", clear_on_submit=False):
+                for cid, n, na, nm in chunk:
+                    c1, c2 = st.columns([1, 7])
+                    aid, fidx = reps.get(cid, (None, None))
+                    crop = (face_crop_path(aid, fidx) if aid is not None else None)
+                    if crop and crop.exists():
+                        c1.image(str(crop), width=76)
+                    else:
+                        c1.caption("无图")
+                    c2.text_input(
+                        f"人 {cid} · {n} 张脸 / {na} 个素材",
+                        value=nm or "", key=f"nm_{cid}",
+                        placeholder="填名字（例如：妈妈 / 老王）")
+                submitted = st.form_submit_button("💾 保存名字", type="primary")
+
+            if submitted:
+                # 写库一律走 write_with_retry：描述/检测任务在跑时，WAL 自动
+                # checkpoint 会抢排他锁，那一刻 busy_timeout 不生效，SQLite
+                # 立即返回 BUSY。起名字时撞上就是"点保存没反应"。
+                todo = []
+                for cid, n, na, nm in chunk:
+                    new = (st.session_state.get(f"nm_{cid}") or "").strip()
+                    if new != (nm or ""):
+                        todo.append((new or None, cid))
+
+                def _save():
+                    con = db_conn()
+                    try:
+                        con.executemany(
+                            "UPDATE faces SET name=? WHERE cluster_id=?", todo)
+                        con.commit()
+                    finally:
+                        con.close()
+
+                changed = len(todo)
+                if changed:
+                    write_with_retry(_save)
+                if changed:
+                    # 名字存在 wal 里，主库 mtime 未必变；手动把缓存版本顶一格，
+                    # 否则 rerun 之后侧栏「人物」还是空的，像是没保存成功。
+                    st.session_state["data_ver"] = data_ver() + 1
+                    st.success(f"已保存 {changed} 个名字。左侧「人物」里可以直接筛了。")
+                    st.rerun()
+                else:
+                    st.info("名字没有变化。")
+
+            # 点人名看这个人的照片
+            named_list = [c for c in clusters if c[3]]
+            if named_list:
+                st.markdown("---")
+                pick_person = st.selectbox(
+                    "看某个人出现在哪些素材里",
+                    [c[3] for c in named_list], key="who_view")
+                if pick_person:
+                    st.caption("在下面按这个人筛：把「关键词」留空、点左侧人物多选即可。"
+                               "这里直接给出命中数量：")
+                    sub = df[df["face_names"].fillna("").str.contains(
+                        pick_person, regex=False)]
+                    st.metric(f"「{pick_person}」出现的素材数", f"{len(sub):,}")
+                    render_cards(sub.head(30), 6, f"who_{pick_person}")
+
+    # 弹窗已经移进 render_cards（fragment）内部：这里再调一次会导致
+    # 同一个弹窗叠两层。fragment 重绘时也走不到这一段。
+
+    toast = st.session_state.pop("edit_toast", None)
+    if toast:
+        st.toast(toast, icon="✅")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    finally:
+        # 每次脚本运行结束写一行汇总。用 try/finally 是为了 main() 里提前
+        # return（库为空、被删光）时也能留下痕迹——那种情况恰恰最该看日志。
+        perf_flush()

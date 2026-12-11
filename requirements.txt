@@ -1,0 +1,40 @@
+# 素材索引系统的完整依赖。重建环境时用：
+#   python -m venv venv
+#   venv\Scripts\python.exe -m pip install -r requirements.txt
+#   （torch 单独装，见文件末尾说明）
+
+numpy==2.2.6
+pandas==2.3.3
+Pillow==12.3.0
+pillow-heif==1.8.1
+opencv-python-headless
+tqdm==4.70.1
+requests==2.34.2
+scikit-learn==1.7.2
+scipy==1.15.3
+reverse_geocoder==1.5.1
+
+streamlit==1.65.0
+
+# 语义搜索（Chinese-CLIP）
+transformers==4.46.3
+tokenizers==0.20.3
+huggingface-hub==0.26.5
+safetensors
+sentencepiece
+
+# 让 stage5_caption.py 能用 low_cpu_mem_usage=True 加载 Qwen2-VL。
+# 没有它，transformers 走老路径：先在 CPU 上建完整模型再搬 GPU，
+# 私有内存实测 12 GB（机器只有 15.7 GB）→ 模型被换出到页面文件，
+# 描述速度从 1.5 个/秒掉到 0.2 个/秒。装了之后降到 8 GB，速度恢复正常。
+accelerate==1.15.0
+
+# 人脸（facenet-pytorch 的 setup.py 写死了 torch<2.3 / numpy<2，
+# 但代码本身在 torch 2.6 + numpy 2.2 下能跑，所以用 --no-deps 装，别让它降级整个环境）
+facenet-pytorch==2.6.0
+
+# torch 要单独装，因为必须指定 CUDA 版本，否则会下到 CPU 版：
+#   venv\Scripts\python.exe -m pip install torch==2.6.0+cu124 torchvision==0.21.0+cu124 ^
+#       --index-url https://download.pytorch.org/whl/cu124
+torch==2.6.0+cu124
+torchvision==0.21.0+cu124

@@ -1,0 +1,70 @@
+# =====================================================================
+# 本地素材索引 —— 这个仓库只放代码与文档
+#
+# 原则：任何「我的数据」都不进版本库。
+#   - 索引库、缩略图、视频抽帧、人脸裁切   → 本地生成的派生产物
+#   - 模型权重、wheel、exiftool            → 自己按 docs/INSTALL.md 装
+#   - config.json                          → 含 NAS 地址与私有目录，只保留模板
+#   - 素材清单类 CSV                        → 含真实文件名/路径，属个人数据
+# =====================================================================
+
+# ---- 数据与派生产物 ----
+index.db
+index.db-wal
+index.db-shm
+*.db
+*.db-wal
+*.db-shm
+thumbs/
+frames/
+faces_out/
+models/
+pkg/
+logs/
+STOP_FACES
+*.webp
+*.jpg
+*.jpeg
+*.png
+*.heic
+*.mp4
+
+# ---- 个人素材清单（文件名本身就含隐私）----
+*.csv
+*.xlsx
+
+# ---- 个人配置：只提交模板 ----
+config.json
+!config.example.json
+
+# ---- 本地运维手册（含本机路径与网络信息，不共享）----
+README.local.md
+
+# ---- 第三方组件（体积大、可复现）----
+tools/et.zip
+tools/exiftool-*/
+*.whl
+
+# ---- Python 环境 ----
+venv/
+venv_broken_*/
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ipynb_checkpoints/
+
+# ---- 编辑器 / 系统 ----
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+~$*
+
+# ---- 临时 ----
+*.log
+*.tmp
+*.bak

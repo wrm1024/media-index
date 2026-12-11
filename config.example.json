@@ -1,0 +1,48 @@
+{
+  "_usage": "把本文件复制成 config.json 再按自己的情况改。config.json 已列在 .gitignore 里，不会被提交——它记录的是你自己的存储地址和排除规则。",
+  "_note": "roots 可以只有一个，也可以多个；键名（PHOTOS/MACBOOK…）只是给人看的标签，程序不做语义判断。支持 UNC 网络路径（\\\\nas\\photos）、盘符（D:\\Photos）、以及 Linux 挂载点（/mnt/photos）。",
+  "roots": {
+    "PHOTOS": "\\\\nas\\photos",
+    "MACBOOK": "\\\\nas\\macbook-photos",
+    "EDIT": "\\\\nas\\video-projects",
+    "CLOUD": "\\\\nas\\cloud-downloads",
+    "SHARED": "\\\\nas\\shared"
+  },
+  "exclude_dirs": [
+    "@eaDir",
+    "#recycle",
+    "@tmp",
+    ".git",
+    "System Volume Information",
+    "$RECYCLE.BIN",
+    ".TemporaryItems",
+    ".Trashes",
+    "@Recently-Snapshot"
+  ],
+  "_note_exclude_paths": "按路径片段排除，比按目录名精确。macOS 的 .photoslibrary 里只有 Masters/ 和 resources/media/master/ 是原件，proxies 是 100px 预览图、media/face 是人脸裁切，都是可再生的派生物，收进索引只会变成一堆低清噪声。",
+  "exclude_paths": [
+    "\\resources\\proxies",
+    "\\resources\\media\\face",
+    "\\resources\\renders",
+    "\\iPhoto 图库.migratedphotolibrary\\Thumbnails"
+  ],
+  "exclude_files": [
+    ".DS_Store",
+    "Thumbs.db",
+    "desktop.ini",
+    ".directory"
+  ],
+  "photo_ext": [
+    "jpg", "jpeg", "png", "heic", "heif", "webp", "bmp", "tif", "tiff",
+    "dng", "cr2", "cr3", "nef", "arw", "raf", "orf", "rw2", "srw", "pef", "gpr"
+  ],
+  "video_ext": [
+    "mp4", "mov", "m4v", "avi", "mkv", "wmv", "flv", "webm", "mpg", "mpeg",
+    "3gp", "mts", "m2ts", "ts", "insv", "lrv", "mp2"
+  ],
+  "raw_ext": [
+    "dng", "cr2", "cr3", "nef", "arw", "raf", "orf", "rw2", "srw", "pef", "gpr"
+  ],
+  "live_photo_video_ext": ["mov"],
+  "min_bytes": 4096
+}

@@ -1,0 +1,14 @@
+# 统一换行策略
+* text=auto eol=lf
+
+# Windows 批处理：**必须保持原样，绝不转换**
+# 这些文件是 GBK 编码 + CRLF 换行，cmd 才认。git 一旦做换行/编码转换，
+# 就会出现「整份文件被当成一行执行」「中文全是乱码」这类诡异故障。
+*.bat -text
+*.cmd -text
+
+# 文档与配置
+*.md text eol=lf
+*.json text eol=lf
+*.py text eol=lf
+*.txt text eol=lf
