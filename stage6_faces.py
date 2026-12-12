@@ -52,6 +52,7 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 DB = HERE / "index.db"
 THUMBS = HERE / "thumbs"
+FRAMES = HERE / "frames"        # 视频抽帧（--source frame 用）
 FACES_OUT = HERE / "faces_out"
 # 想让正在跑的循环停下来，建这个文件就行（不用去杀进程，杀进程会丢当前批次的记录）
 STOP_FILE = HERE / "STOP_FACES"
@@ -141,7 +142,8 @@ def save_crop(tensor, path: Path):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--source", choices=["origin", "thumbs"], default="origin")
+    ap.add_argument("--source", choices=["origin", "thumbs", "frame"], default="origin",
+                    help="origin=读原图；thumbs=读320px缩略图；frame=读视频已抽好的 f0.jpg（配合 --kind video）")
     ap.add_argument("--limit", type=int, default=0, help="只处理 N 个（0=全部），用于试跑")
     ap.add_argument("--redo", action="store_true", help="重跑已经扫描过的")
     ap.add_argument("--min-face", type=int, default=16, help="最小人脸边长（像素）")
@@ -152,8 +154,8 @@ def main():
     # 放宽是因为家庭照片里后排的人脸本来就小，漏检比误检代价大得多：
     # 误检出来的路人脸聚不成簇，用户不命名就行，不碍事。
     ap.add_argument("--thr", default="0.5,0.6,0.6", help="MTCNN 三级阈值，逗号分隔")
-    ap.add_argument("--kind", default="photo", choices=["photo", "all"],
-                    help="photo=只处理照片（默认，视频读原图太慢）；all=照片+视频")
+    ap.add_argument("--kind", default="photo", choices=["photo", "video", "all"],
+                    help="photo=只处理照片（默认）；video=只处理视频（须配 --source frame）；all=照片+视频")
     # 实测（同一批 80 张 HEIC，RTX 4070 Laptop）：
     #   workers=6 -> 0.8 个/秒   workers=4 -> 2.6 个/秒   workers=3 -> 3.8 个/秒
     # 越并发越慢，因为 HEIC 解码是纯 CPU 的，6 个线程把核占满之后，
@@ -195,6 +197,10 @@ def main():
         # 视频要读整条原文件才能抽一帧，4,529 条视频比 27,554 张照片还慢，
         # 而视频里的人脸通常一闪而过、聚类价值低。先用照片把人物库建起来。
         where.append("a.kind = 'photo'")
+    elif args.kind == "video":
+        # 视频从 stage2 已抽好的 f0.jpg 检测（--source frame），不用再读整条原片。
+        # 只处理有帧的视频：frame_failed / 黑帧的没有 f0，跳过后自然不进人物检索。
+        where.append("a.kind = 'video'")
     if not args.redo:
         # 只跳过真正扫完的（ok / noface）。失败的（fail）下轮还要再试一次，
         # 否则 NAS 抖一下、或者缺个解码器，那批照片就被永久判定成"扫过了"。
@@ -249,6 +255,10 @@ def main():
     def path_of(full_path: str, aid: int) -> Path:
         if args.source == "thumbs":
             return THUMBS / f"{aid:08d}"[-2:] / f"{aid:08d}.webp"
+        if args.source == "frame":
+            # 视频不读原片（PIL 打不开 MOV/MP4），读 stage2 抽好的 f0.jpg。
+            # HDR 视频的 f0 已带 tone mapping，颜色正常，不影响人脸检测。
+            return FRAMES / f"{aid:08d}" / "f0.jpg"
         return Path(full_path)
 
     def load(item):
