@@ -56,6 +56,39 @@ def _run(cmd: list[str], timeout: int) -> bool:
         return False
 
 
+def _ok(p: Path) -> bool:
+    """文件存在且非空才算抽帧成功（ffmpeg 有时 rc=0 却什么都没写）。"""
+    try:
+        return p.exists() and p.stat().st_size > 0
+    except OSError:
+        return False
+
+
+def _grab(pp: str, dec: list[str], vf: str, t: float, out: Path,
+          timeout: int) -> bool:
+    """在 t 秒处抽一帧到 out。"""
+    out.unlink(missing_ok=True)
+    if not _run(["ffmpeg", "-y", "-v", "error", *dec,
+                 "-ss", f"{t:.3f}", "-i", pp, "-frames:v", "1",
+                 "-vf", vf, str(out)], timeout):
+        return False
+    return _ok(out)
+
+
+def _pad_tail(tmp: Path) -> bool:
+    """缺的帧用上一张已有的补齐；连首帧都没有就当失败。"""
+    if not _ok(tmp / "f01.jpg"):
+        return False
+    last = tmp / "f01.jpg"
+    for i in range(1, N_FRAMES + 1):
+        p = tmp / f"f{i:02d}.jpg"
+        if _ok(p):
+            last = p
+        else:
+            shutil.copyfile(last, p)
+    return True
+
+
 def _render(pp: str, dur: float, is_hdr: bool, vcodec: str,
             tmp: Path, timeout: int) -> bool:
     """把 12 帧渲染到 tmp 目录。"""
@@ -79,21 +112,31 @@ def _render(pp: str, dur: float, is_hdr: bool, vcodec: str,
     # 12~20 秒：一条命令 fps 均匀取 12 帧（每帧都能落到不同时刻）
     if N_FRAMES <= dur <= SHORT_SEC:
         vf = video_filter(FRAME_W, is_hdr, extra=f"fps={N_FRAMES / max(dur, 1.0):.5f}")
-        return _run(["ffmpeg", "-y", "-v", "error", *dec, "-i", pp,
-                     "-vf", vf, "-frames:v", str(N_FRAMES),
-                     str(tmp / "f%02d.jpg")], timeout)
+        _run(["ffmpeg", "-y", "-v", "error", *dec, "-i", pp,
+              "-vf", vf, "-frames:v", str(N_FRAMES),
+              str(tmp / "f%02d.jpg")], timeout)
+        # fps 滤镜不补帧：时长算得偏大时可能只出 11 张，末尾几张用最后一张补齐
+        return _pad_tail(tmp)
 
     # 1~12 秒或 >20 秒：逐帧 seek（短片多个时刻会落到同一帧，重复是有意的；
     # 长片靠它省掉整段解码，35 秒 4K 从 16.3 秒降到 8.3 秒）
     vf = video_filter(FRAME_W, is_hdr)
     for i in range(1, N_FRAMES + 1):
+        out = tmp / f"f{i:02d}.jpg"
         t = dur * (i - 0.5) / N_FRAMES
-        ok = _run(["ffmpeg", "-y", "-v", "error", *dec,
-                   "-ss", f"{t:.3f}", "-i", pp, "-frames:v", "1",
-                   "-vf", vf, str(tmp / f"f{i:02d}.jpg")], timeout)
-        if not ok:
-            return False
-    return True
+        # 容器时长常比视频流长（音轨更长、尾部丢帧的旧手机视频），末尾 seek 会一帧
+        # 都取不到，ffmpeg 报 "Nothing was written into output file" 并返回非 0。
+        # 依次往前退着试；实在取不到就复制上一帧——宁可重复也不能缺格。
+        for back in (0.0, 0.12, 0.35, 0.8, 1.6):
+            tt = max(0.0, min(t, dur * 0.97) - back)
+            if _grab(pp, dec, vf, tt, out, timeout):
+                break
+        else:
+            prev = tmp / f"f{i - 1:02d}.jpg" if i > 1 else None
+            if not (prev and _ok(prev)):
+                return False
+            shutil.copyfile(prev, out)
+    return _pad_tail(tmp) is True
 
 
 def ensure_preview(asset_id: int, path: str, duration: float,

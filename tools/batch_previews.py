@@ -121,6 +121,8 @@ def main() -> int:
                 log(f"进度 {n}/{len(todo)} 成功 {ok} 失败 {fail} "
                     f"用时 {el/60:.1f}min 预计剩余 {eta/60:.1f}min")
 
+    # 无失败也要动这个文件：否则上一轮的旧清单留着，下次 --retry-failed 会重跑一批
+    # 早就修好的 id，还可能让人误以为这次又失败了 69 个。
     if failures:
         FAILED_CSV.parent.mkdir(parents=True, exist_ok=True)
         with FAILED_CSV.open("w", encoding="utf-8-sig", newline="") as f:
@@ -128,6 +130,9 @@ def main() -> int:
             w.writeheader()
             w.writerows(failures)
         log(f"失败清单已写 {FAILED_CSV}")
+    elif FAILED_CSV.exists():
+        FAILED_CSV.unlink()
+        log("无失败，已清掉上一轮的失败清单")
     log(f"完成：成功 {ok} 失败 {fail}，总用时 {(time.time()-t_start)/60:.1f} 分钟")
     return 0
 
