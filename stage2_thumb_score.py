@@ -112,11 +112,34 @@ def probe_is_hdr(path: str) -> bool:
     return any(tok in info for tok in hdr_tokens)
 
 
-# HLG/PQ → SDR 的色调映射链。npl=250 是 HLG 场景的经验值：
-# 实测沙滩/球场两种场景都明显比不映射鲜艳，又不像 npl=400 那样压暗或 mobius 那样过曝。
+# HLG/PQ → SDR 的色调映射链。npl=250 是 HLG 场景的经验值。曲线选 mobius 不是 hable：
+#   - hable：中间调压暗 18%、白物亮度 162→128（白变灰）、暗部死黑，用户反馈"不如原版"。
+#   - mobius：亮度基本不变（170）、白柱 167、饱和度 0.155→0.224，最接近 iPhone 观感；
+#     代价是高光轻微裁剪（约 9% 像素贴顶），但高光区仍有细节，视觉可接受。
+# 顺序很重要：**先缩到目标尺寸再做映射**。在 4K 原始分辨率上跑 zscale 实测 72 秒/12帧，
+# 缩到 240 宽后只要 1.6 秒（差的不是算法是像素数），且 240px 的缩略图看不出区别。
 # libplacebo 在本机 ffmpeg 会崩（0xC0000005），所以走 zscale + tonemap。
-HDR_TONEMAP = ("zscale=t=linear:npl=250,tonemap=hable,"
-               "zscale=t=bt709:p=bt709:m=bt709:r=tv,format=yuv420p,")
+VIDEO_TONEMAP = ("zscale=t=linear:npl=250,tonemap=mobius,"
+                 "zscale=t=bt709:p=bt709:m=bt709:r=tv,format=yuv420p")
+
+
+def video_filter(width: int, is_hdr: bool, extra: str = "") -> str:
+    """视频滤镜链：缩放到 width → （HDR 时）色调映射。
+
+    宽高都强制偶数（zscale 的 yuv420 子采样要求），所以用 -2 而不是 -1：
+    实测 -1 算出奇数高度会让 zscale 直接报 "image dimensions must be divisible
+    by subsampling factor" 并输出 0 帧。
+    """
+    vf = f"scale='trunc(min({width},iw)/2)*2':-2"
+    if extra:
+        vf = extra + "," + vf
+    if is_hdr:
+        vf += "," + VIDEO_TONEMAP
+    return vf
+
+
+# 兼容旧名（历史脚本按「映射链 + 自己的 scale」拼接，现已改走 video_filter）
+HDR_TONEMAP = VIDEO_TONEMAP + ","
 
 
 def extract_video_frame(path: str, duration: float, pos: float, out: Path,
@@ -134,8 +157,8 @@ def extract_video_frame(path: str, duration: float, pos: float, out: Path,
     is_hdr=True 时在 scale 前插入色调映射链，把 HDR 转成 SDR，修复发灰。
     """
     t = max(0.0, duration * pos) if duration else 0.5
-    # HDR 走硬解（软解本来就崩），滤镜链 = tonemap + scale
-    vf = (HDR_TONEMAP if is_hdr else "") + f"scale='min({SCORE_MAX},iw)':-2"
+    # 先缩放再映射（见 VIDEO_TONEMAP 注释），HDR 与 SDR 共用同一条链
+    vf = video_filter(SCORE_MAX, is_hdr)
 
     def run(prefix):
         cmd = ["ffmpeg", "-y", "-v", "error", *prefix,

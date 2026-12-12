@@ -38,11 +38,19 @@ def is_hdr_via_db_row(path: str) -> bool:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--limit", type=int, default=0, help="只处理前 N 个（试跑）")
+    ap.add_argument("--only-id", type=int, default=0, help="只处理指定 id")
     ap.add_argument("--workers", type=int, default=8, help="并行探测线程数")
     ap.add_argument("--dry-run", action="store_true", help="只统计 HDR 数量，不重抽")
+    ap.add_argument("--rescore", action="store_true",
+                    help="同时重算评分（默认保留旧分，见下方说明）")
     ap.add_argument("--force", action="store_true",
                     help="连非 HDR 也重抽（一般不用）")
     args = ap.parse_args()
+
+    # 默认不重算评分：曝光分的理想均值是 118（按 SDR 调的），而 HDR 视频经 mobius
+    # 映射后整体亮度约 170，重算会让 2596 个视频系统性掉 10 分、排序整体下移。
+    # 色调映射只改「显示」，不改画面内容的真实曝光，评分不该跟着来回跳。
+    # 需要重算时显式传 --rescore。
 
     if not DB.exists():
         sys.exit("数据库不存在")
@@ -55,6 +63,13 @@ def main():
         WHERE kind='video' AND status='ok' AND vcodec IN ('hevc','h265','hvc1','hev1')
         ORDER BY id
     """).fetchall()
+    # 先截断再探测：探测要走 NAS ffprobe，2596 个要几分钟，
+    # 放在截断前会让 --limit 3 也跑满全量（踩过：前台 120 秒超时被杀）
+    if args.only_id:
+        rows = [r for r in rows if r["id"] == args.only_id]
+    if args.limit:
+        rows = rows[:args.limit]
+        print(f"--limit 生效，只探测 {len(rows)} 个候选", flush=True)
     print(f"待探测 HEVC 视频: {len(rows):,}", flush=True)
 
     # 并行探测哪些是 HDR
@@ -69,9 +84,6 @@ def main():
             if aid is not None:
                 hdr_ids.append(aid)
     print(f"探测完成 {time.time()-t0:.0f}s，命中 HDR: {len(hdr_ids):,}", flush=True)
-    if args.limit:
-        hdr_ids = hdr_ids[:args.limit]
-        print(f"--limit 生效，本次只处理 {len(hdr_ids)} 个", flush=True)
     if args.dry_run:
         con.close()
         return
@@ -86,6 +98,7 @@ def main():
 
     done = fail = 0
     t1 = time.time()
+    pending = 0
     tasks = [(id2row[a]["id"], id2row[a]["full_path"], "video",
               id2row[a]["duration"], id2row[a]["vcodec"]) for a in hdr_ids]
     with ThreadPoolExecutor(max_workers=args.workers) as ex:
@@ -95,13 +108,19 @@ def main():
                 fail += 1
                 print(f"  [FAIL] id={aid} err={err}", flush=True)
             else:
-                cur = con.cursor()
-                cur.execute(upsert, (aid, *[s[c] for c in S2.SCORE_COLS]))
-                con.commit()
+                if args.rescore:
+                    cur = con.cursor()
+                    cur.execute(upsert, (aid, *[s[c] for c in S2.SCORE_COLS]))
+                    # 每 10 条提交：逐条提交会反复拿 WAL 写锁，跟正在用的界面抢锁
+                    pending += 1
+                    if pending >= 10:
+                        con.commit()
+                        pending = 0
                 done += 1
             if i % 100 == 0:
                 print(f"  进度 {i}/{len(tasks)}  成功{done} 失败{fail} "
                       f"耗时{time.time()-t1:.0f}s", flush=True)
+    con.commit()
 
     con.close()
     print(f"完成: 成功 {done}，失败 {fail}，耗时 {time.time()-t1:.0f}s", flush=True)
