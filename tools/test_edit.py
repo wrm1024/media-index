@@ -116,7 +116,7 @@ def main():
         ok &= list(only) == ["caption"]
 
         # 6) 侧栏人物列表能出现手填的名字
-        people, _ = app.face_people()
+        people, _, _ = app.face_people(app.data_ver())
         hit = TEST_FACES in people
         print("\n【侧栏人物】")
         print(f"  {'✓' if hit else '✗'} 手填的「{TEST_FACES}」进了筛选列表"

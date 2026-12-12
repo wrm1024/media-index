@@ -237,16 +237,119 @@ def hidden_ver() -> int:
     return st.session_state.get("hidden_ver", 0)
 
 
-@st.cache_data(ttl=120)
-def load(ver: int = 0, limit: int = 200000) -> pd.DataFrame:
-    """读全部素材主表。
+@st.cache_resource(show_spinner=False)
+def _sig_conn():
+    """专门用来问「库变了没」的长连接（进程内只有一个，跨会话共享）。
 
-    缓存键只有 ver，**故意不带 index.db 的 mtime**：
+    check_same_thread=False：Streamlit 每个会话在自己的线程里跑脚本，长连接
+    必然被多线程访问。sqlite3 模块本身是串行化编译的（SQLITE_THREADSAFE=1），
+    并发访问同一个连接是安全的；这里也只读一条 PRAGMA，不写。
+    """
+    con = sqlite3.connect(DB, timeout=30, check_same_thread=False)
+    con.execute("PRAGMA busy_timeout=30000")
+    return con
+
+
+def _db_sig_counts() -> int:
+    """退路：数不出来 data_version 时，用几个 COUNT 凑一个指纹。
+
+    注意那条 `faces WHERE name IS NOT NULL` 是全表扫（实测 176ms），
+    所以它只当退路用——正常路径是 0.02ms 的 PRAGMA。
+    """
+    con = db_conn()
+    try:
+        sig: list[int] = []
+        for sql in ("SELECT COUNT(*), IFNULL(MAX(id),0) FROM assets",
+                    "SELECT COUNT(*) FROM captions",
+                    "SELECT COUNT(*) FROM faces WHERE name IS NOT NULL AND name <> ''",
+                    "SELECT COUNT(*) FROM manual_edit",
+                    "SELECT COUNT(*) FROM hidden_asset"):
+            try:
+                sig.extend(int(x) for x in con.execute(sql).fetchone())
+            except sqlite3.OperationalError:
+                sig.append(-1)          # 表还没建（没跑过那一步）
+        return hash(tuple(sig))
+    finally:
+        con.close()
+
+
+def db_sig() -> int:
+    """库内容的版本号，给 load() 当缓存键。
+
+    为什么不再靠 TTL：原来 load 是 `@st.cache_data(ttl=120)`，每过 2 分钟缓存
+    自动过期，**下一次点任何东西都要重新读 3.9 万行**——日志里那几条
+    `load_sql 8500ms` 就是它，用户感受到的是「筛着筛着突然卡十秒」。
+    TTL 到期的时间点还不可预测，所以这个卡顿看起来很随机。
+
+    改用 SQLite 自己的 `PRAGMA data_version`：这是一个随「别的连接提交了事务」
+    而递增的计数器，读一次 0.02ms。注意它的语义正好合用——
+      · 后台跑批/我们自己的写库都走别的连接 → 计数器会变 → 重读
+      · 同一条连接自己写不会变 → 但我们这个长连接只读，不存在这种情况
+      · WAL checkpoint 不算提交 → 不会像以前按 mtime 判断那样被误伤
+    应用内的修改还会额外把 data_ver +1（双保险，立即生效，不用等计数器）。
+    """
+    try:
+        return int(_sig_conn().execute("PRAGMA data_version").fetchone()[0])
+    except Exception:                   # noqa: BLE001  连不上就退回数 COUNT
+        return _db_sig_counts()
+
+
+@st.cache_resource(show_spinner=False)
+def _load_state() -> dict:
+    """进程内共享的「当前已加载数据」状态（跨会话、跨 rerun 都只一份）。
+
+    脚本每次 rerun 都会重新执行一遍，模块级变量会被清掉，所以这份状态必须
+    挂在 cache_resource 上。它同时充当缓存本身：df 就是这个 dict 里的一项。
+    """
+    return {"sig": None, "ver": None, "df": None, "at": 0.0}
+
+
+def load(sig: int = 0, ver: int = 0, gap: float = 8.0) -> pd.DataFrame:
+    """拿全部素材主表（带缓存的入口，真正的读取在 _load_df 里）。
+
+    缓存键是 (sig, ver)，**故意不用 index.db 的 mtime**：
     库是 WAL，后台人脸检测每几分钟 checkpoint 一次，主库 mtime 跟着变，
     那样每次 mtime 跳一下缓存就作废，用户随便点个按钮都要重读 1 秒。
-    界面上的数据变化只有两类：用户自己改的（走 data_ver 顶缓存，立即生效）、
-    后台跑批新增的（120 秒后自动刷新，看得见进度就行）。
+
+    两层判断：
+      · sig（PRAGMA data_version）和 ver 都没变 → 直接用现成的 df，0ms
+      · sig 变了但 ver 没变 → 说明是**外部**写库（后台跑批每 10 条 commit 一次，
+        data_version 会一直跳）。这时不立刻重读，而是同一版本内至少隔 gap 秒
+        才认一次：否则跑批期间界面会一直重读 3.9 万行，比不刷新还糟。
+      · ver 变了（用户自己改了东西）→ 立刻重读，不等
+
+    返回的 df 被所有会话共享，**任何地方都不能原地改它**——本脚本只做
+    「取子集/排序/新建列到副本」，不写回（gone 过滤、f = f.copy() 加 sim 都先复制）。
     """
+    st_ = _load_state()
+    if st_["df"] is not None:
+        if st_["ver"] == ver and st_["sig"] == sig:
+            return st_["df"]
+        if st_["ver"] == ver and (time.time() - st_["at"]) < gap:
+            return st_["df"]              # 后台在写库，先不追
+    df = _load_df()
+    st_.update(df=df, sig=sig, ver=ver, at=time.time())
+    return df
+
+
+def _load_clear() -> None:
+    """丢掉已加载的数据，下次调用必定重读。
+
+    以前 load 是 st.cache_data，测试里用 load.clear() 强制重读；换成
+    cache_resource + 自己的状态之后没有 .clear() 了，这里补一个同名的。
+    """
+    _load_state().update(sig=None, ver=None, df=None, at=0.0)
+
+
+load.clear = _load_clear          # noqa: 兼容旧调用（tools/test_*.py）
+
+
+def _load_df() -> pd.DataFrame:
+    """真正读库：素材 + 评分 + 描述 + 地点 + 人脸 + 手工修改，拼成一张宽表。
+
+    这是**冷启动**才走一次的路径（实测约 1.2 秒，其中 SQL 约 0.65 秒）。
+    """
+    limit = 200000
     con = db_conn()
     _t_sql = time.perf_counter()
     df = pd.read_sql_query(
@@ -362,33 +465,29 @@ def load(ver: int = 0, limit: int = 200000) -> pd.DataFrame:
     h = df["height"].fillna(0).astype("int64").astype(str)
     df["res"] = (w + "x" + h).where(has_wh, "")
 
-    # 缩略图存在性：原来对 3.9 万条各做一次 Path.exists()，实测占 1.8 秒，
-    # 是首屏加载最大的一笔开销。改成先把 thumbs/ 下所有 webp 文件名扫进一个 set，
-    # 然后只在内存里查表——实测建表 0.04 秒、3.9 万次查表 0.008 秒，
-    # 整段从 1.8 秒降到 0.05 秒。文件系统元数据是热的，所以扫得很快。
-    thumb_names = set()
-    if THUMBS.exists():
-        for sub in THUMBS.iterdir():
-            if sub.is_dir():
-                thumb_names.update(p.name for p in sub.iterdir() if p.suffix == ".webp")
-    df["thumb"] = df["id"].map(
-        lambda i: str(THUMBS / f"{i:08d}"[-2:] / f"{i:08d}.webp")
-        if f"{i:08d}.webp" in thumb_names else None)
-
-    # 路径筛选用：相对目录的第一段（PHOTOS/MobileBackup、MACBOOK/Pictures……）
-    _rd = df["rel_path"].str.rsplit("/", n=1)
-    # 根目录下直接放的文件（rel_path 里没有 /）没有"相对目录"，给空串
-    rel_dir = _rd.str[0].where(_rd.str.len() > 1, "")
-    p1 = rel_dir.fillna("").str.split("/").str[0]
-    p2 = rel_dir.fillna("").str.split("/").str[1:3].str.join("/")
-    df["p1"] = p1
-    df["p2"] = p2
+    # 缩略图路径和目录分组列**不在这里算**：
+    #   · thumb 只有当前这 60 张卡片要用，整库 3.9 万条各拼一次路径 + 建 set
+    #     实测 0.42 秒，全是白算（见 thumb_path()/render_cards）
+    #   · p1/p2 只有侧栏「目录」分组要用，而那是按 data_ver 缓存的，
+    #     放在 load 里等于每次重读库都白拼三列字符串（约 150ms）
+    # 这两笔加起来是 load() 里仅次于 SQL 的开销，挪走之后冷启动快了一半。
     if PERF_ON:
         _PERF["load_sql"] = (time.perf_counter() - _t_sql) * 1000
     return df
 
 
-@st.cache_data(ttl=120)
+def thumb_path(asset_id: int):
+    """这张素材的缩略图路径；没有就返回 None。
+
+    只在渲染当前页的 60 张卡片时调用（而不是整库 3.9 万条）。单次
+    Path.exists() 是 0.05ms 量级，60 张约 3ms；整库做就是 1.8 秒。
+    """
+    s = f"{asset_id:08d}"
+    p = THUMBS / s[-2:] / f"{s}.webp"
+    return p if p.exists() else None
+
+
+@st.cache_data(ttl=120, show_spinner=False)
 def face_clusters(ver: int = 0):
     """读人脸聚类结果：每个簇多少人、叫什么名、用哪张脸当代表。
 
@@ -414,7 +513,8 @@ def face_clusters(ver: int = 0):
     return clusters, rep
 
 
-def face_people():
+@st.cache_data(ttl=1800, show_spinner=False)
+def face_people(ver: int = 0):
     """侧栏「人物」筛选用：返回（人名 -> 素材数, 未命名簇数, 不认识簇数）。
 
     为什么不从 df 里拿：df 只带「已命名」的 face_names，一个名字都没填时
@@ -422,6 +522,10 @@ def face_people():
     这里直接看聚类结果，没命名也能提示「还有 N 组待命名」。
 
     哨兵名 UNKNOWN_PERSON（不认识）不算人名，单独计数：它是个筛选维度，不是一个人。
+
+    按 ver 缓存：它要读 faces + manual_edit 两张表并遍历 1200 多个簇，
+    以前每次 rerun 都重算，是侧栏那块转圈的主因之一；数据只在打标/改人名时变，
+    而那些操作都会把 data_ver +1。
     """
     clusters, _ = face_clusters(data_ver())
     people: dict[str, int] = {}
@@ -454,7 +558,7 @@ def face_people():
     return people, unnamed, unknown
 
 
-@st.cache_data(ttl=120)
+@st.cache_data(ttl=120, show_spinner=False)
 def face_tag_ids(ver: int = 0):
     """三种打标状态各自对应哪些素材 id：已打标 / 未打标 / 不认识。
 
@@ -662,6 +766,21 @@ def detail_block(r: dict):
         st.caption("　｜　".join(extra))
 
 
+def _open_dialog(key: str, asset_id: int) -> None:
+    """打开一个弹窗，并清掉另外两个的排队状态。
+
+    三个弹窗共用 session_state 里的「待打开」标记（edit_id / del_id / preview_id）。
+    必须互斥，否则会出现：点 🎞 预览 → 点 ✕ 关掉 → 再点 🗑，预览又自己弹回来。
+    原因是关闭弹窗只是界面行为，标记还留在 session_state 里，下一次 fragment
+    重绘照着标记又把弹窗建了一遍。这里在「开新的」时把旧标记清掉，
+    再加上 dialog 的 on_dismiss 回调（点 ✕ / 按 Esc 时清标记），两头都堵住。
+    """
+    for k in ("preview_id", "edit_id", "del_id"):
+        if k != key:
+            st.session_state.pop(k, None)
+    st.session_state[key] = asset_id
+
+
 @st.fragment
 def render_cards(sub: pd.DataFrame, ncol: int, key_prefix: str):
     """缩略图墙 + 详情折叠 + 勾选框。key 必须带前缀，否则不同页签会抢同一个 widget。
@@ -694,17 +813,20 @@ def render_cards(sub: pd.DataFrame, ncol: int, key_prefix: str):
     recs = sub.to_dict("records")
     _t_img = 0.0
     _n_img = 0
+    _kb_img = 0
     for i in range(0, len(recs), ncol):
         chunk = recs[i:i + ncol]
         cols = st.columns(ncol)
         for c, r in zip(cols, chunk):
             with c:
                 aid0 = int(r["id"])
-                if r["thumb"]:
+                tp = thumb_path(aid0)
+                if tp:
                     _t1 = time.perf_counter()
-                    st.image(r["thumb"], width="stretch")
+                    st.image(str(tp), width="stretch")
                     _t_img += time.perf_counter() - _t1
                     _n_img += 1
+                    _kb_img += tp.stat().st_size // 1024
                 else:
                     st.markdown(
                         "<div style='height:110px;background:#eee;border-radius:6px;"
@@ -717,7 +839,7 @@ def render_cards(sub: pd.DataFrame, ncol: int, key_prefix: str):
                     if st.button("🎞 预览全片", key=f"{key_prefix}prev_{aid0}",
                                  use_container_width=True,
                                  help="弹出 12 张覆盖全片的抽帧图，快速看完整段视频"):
-                        st.session_state["preview_id"] = aid0
+                        _open_dialog("preview_id", aid0)
                 scores = " ".join(
                     f"{tag}{int(r[col])}" if _ok(r[col]) else f"{tag}-"
                     for tag, col in (("E", "exposure_score"), ("S", "sharpness_score"),
@@ -741,28 +863,36 @@ def render_cards(sub: pd.DataFrame, ncol: int, key_prefix: str):
                 with c2:
                     if st.button("✏️", key=f"{key_prefix}m_{aid}",
                                  help="修改详情：地名、经纬度、人物、中文描述"):
-                        st.session_state["edit_id"] = aid
+                        _open_dialog("edit_id", aid)
                 with c3:
                     if st.button("🗑", key=f"{key_prefix}d_{aid}",
                                  help="删除这个素材（逻辑删除，之后可在左侧「已删除」恢复）"):
-                        st.session_state["del_id"] = aid
+                        _open_dialog("del_id", aid)
                 with st.expander("详情"):
                     detail_block(r)
 
     if PERF_ON and _n_img:
         # st.image 是这台机器上最大的一笔单项开销（读文件 + 生成 image proto +
         # 交给 MediaFileManager），60 张能到两三秒。单独记，别和别的混在一起。
+        # 同时记体积：如果 ms/张 高而 KB 也大，瓶颈就是往浏览器传字节（远程访问
+        # 走 Tailscale 时尤其明显），该减张数/减尺寸；KB 很小却是 20ms/张，
+        # 那才是 Streamlit 自己的开销。
         dt = _t_img * 1000
         _PERF["cards_img"] = _PERF.get("cards_img", 0.0) + dt
         _PERF["cards_n"] = _n_img
+        _PERF["cards_kb"] = _PERF.get("cards_kb", 0.0) + _kb_img
         # 卡片区自己也写一行：fragment 单独重绘（点 ✏️/🗑/勾选）时走不到 main()
         # 末尾的 perf_flush，不写就查不到这类交互到底花了多久。
         _perf_write(f"[{datetime.now():%H:%M:%S}] 卡片区（{key_prefix}）"
                     f" │ {_n_img} 张图共 {dt:.0f}ms（{dt/max(_n_img,1):.0f}ms/张）"
-                    f" │ 卡片 {len(recs)} 个")
+                    f" {_kb_img}KB │ 卡片 {len(recs)} 个")
 
     # 弹窗放在 fragment 内部末尾。放进循环里会导致每张卡片各调一次 st.dialog
     # （同一个弹窗叠 60 层），放在 fragment 外面则根本不会被触发。
+    #
+    # 三个 key 互斥：只允许一个弹窗在排队。不加这条会出现「关了预览，再点删除，
+    # 预览又自己弹回来」——因为点 ✕ 只是关掉了界面，session_state 里的
+    # preview_id 还在，下一次 fragment 重绘又照着它把弹窗建了一遍。
     if st.session_state.get("edit_id"):
         edit_dialog(int(st.session_state["edit_id"]))
     if st.session_state.get("del_id"):
@@ -890,7 +1020,7 @@ def csv_fingerprint(f: pd.DataFrame, ver: int) -> str:
     return h.hexdigest()
 
 
-@st.cache_data(ttl=120)
+@st.cache_data(ttl=120, show_spinner=False)
 def score_quantiles(ver: int, gone_key: tuple, _df: pd.DataFrame) -> dict:
     """每项评分的全库 50/75/90 分位，给侧栏滑条的 help 文案用。
 
@@ -908,24 +1038,27 @@ def score_quantiles(ver: int, gone_key: tuple, _df: pd.DataFrame) -> dict:
     return out
 
 
-@st.cache_data(ttl=120)
+@st.cache_data(ttl=3600, show_spinner=False)
 def dir_grouping(ver: int, gone_key: tuple, depth: int, _df: pd.DataFrame):
     """目录分组列 + 各目录素材数。depth=1/2/3 对应路径的层级。
 
     返回 (gcol, counts)：gcol 是与 df 同索引的 Series（过滤时按索引对齐用），
     counts 是 value_counts 的降序结果（喂给侧栏多选）。
 
-    **gone_key 必须进缓存键**：df 已经被「本次会话刚删掉的」剔过一轮，行数
-    和索引都变了。只按 (ver, depth) 缓存的话，删完素材这一下会拿到长度对不上的
-    旧 gcol，`mask &= gcol.reindex(...)` 直接错位——筛选结果会莫名少一堆。
+    p1/p2 在这里现拼，不再让 load() 预先把这两列挂到 3.9 万行的主表上：
+    只有这一个功能用得到，而它是按 (ver, gone, depth) 缓存的，拼一次能用很久。
     """
-    key = "p1" if depth == 1 else "p2"
-    if depth < 3:
-        # 目录名拼上 root，避免 PHOTOS/Pictures 和 MACBOOK/Pictures 混在一起
-        gcol = _df["root"] + "\\" + _df[key].fillna("").str.replace("/", "\\")
+    # 相对目录（rel_path 去掉文件名）；根目录下直接放的文件没有目录，给空串
+    rd = _df["rel_path"].str.rsplit("/", n=1)
+    rel_dir = rd.str[0].where(rd.str.len() > 1, "").fillna("")
+    if depth == 1:
+        seg = rel_dir.str.split("/").str[0]
+    elif depth == 2:
+        seg = rel_dir.str.split("/").str[1:3].str.join("/")
     else:
-        gcol = _df["root"] + "\\" + _df["rel_path"].str.rsplit(
-            "/", n=1).str[0].fillna("").str.replace("/", "\\")
+        seg = rel_dir
+    # 目录名拼上 root，避免 PHOTOS/Pictures 和 MACBOOK/Pictures 混在一起
+    gcol = _df["root"] + "\\" + seg.str.replace("/", "\\")
     gcol = gcol.where(gcol.str.count("\\\\") > 0, _df["root"])
     return gcol, gcol.value_counts()
 
@@ -1020,7 +1153,7 @@ def unhide_assets(ids) -> int:
     return write_with_retry(_do)
 
 
-@st.cache_data(ttl=120)
+@st.cache_data(ttl=120, show_spinner=False)
 def load_hidden(ver: int = 0) -> pd.DataFrame:
     """侧栏「已删除」列表。ver 就是 hidden_ver()，删除/恢复后把它 +1 强制重读。"""
     con = db_conn()
@@ -1144,7 +1277,18 @@ def save_manual(asset_id: int, values: dict) -> dict:
     return changes
 
 
-@st.dialog("🎞 视频预览 · 12 帧看全片", width="large")
+def _dismiss(key: str):
+    """弹窗被 ✕ / Esc 关掉时清标记（on_dismiss 回调）。
+
+    不加这个回调的话，关掉只是关掉了界面：session_state 里的 preview_id 还在，
+    用户接着点删除/改详情（触发 fragment 重绘），旧预览会照着标记再弹一次，
+    内容还是上次那条素材——这就是「莫名其妙又打开刚才的预览」的成因。
+    """
+    st.session_state.pop(key, None)
+
+
+@st.dialog("🎞 视频预览 · 12 帧看全片", width="large",
+           on_dismiss=lambda: _dismiss("preview_id"))
 def video_preview_dialog(asset_id: int):
     """点卡片上「🎞 预览全片」弹出：12 张覆盖全片的抽帧图，4×3 网格。
 
@@ -1177,7 +1321,7 @@ def video_preview_dialog(asset_id: int):
             st.error("抽帧失败：原文件读不到，或视频编码无法解码。"
                      "（可先确认 NAS 映射是否正常）")
             if st.button("关闭", key=f"prevfail_{asset_id}"):
-                st.session_state.pop("preview_id", None)
+                _dismiss("preview_id")
                 st.rerun()
             return
 
@@ -1189,12 +1333,14 @@ def video_preview_dialog(asset_id: int):
             st.image(str(fp), width="stretch")
             st.caption(f"{dur * (i + 0.5) / len(frames):.1f}s")
 
+    st.caption("看完直接点右上角 ✕ 关闭：那是浏览器端关的，不用等页面重算。"
+               "下面的按钮要触发一次重绘，会多等一会儿。")
     if st.button("关闭预览", key=f"prevclose_{asset_id}", use_container_width=True):
-        st.session_state.pop("preview_id", None)
+        _dismiss("preview_id")
         st.rerun()
 
 
-@st.dialog("确认删除")
+@st.dialog("确认删除", on_dismiss=lambda: _dismiss("del_id"))
 def delete_dialog(asset_id: int):
     """点卡片上的 🗑 弹出来的确认框。
 
@@ -1236,7 +1382,7 @@ def delete_dialog(asset_id: int):
         st.rerun()
 
 
-@st.dialog("修改详情", width="large")
+@st.dialog("修改详情", width="large", on_dismiss=lambda: _dismiss("edit_id"))
 def edit_dialog(asset_id: int):
     """点卡片上的「修改详情」弹出来的窗口。
 
@@ -1340,8 +1486,10 @@ def main():
     # 但 st.cache_data 命中后还要把结果反序列化一份新的 DataFrame（3.9 万行 × 43 列），
     # 这笔拷贝是每个 rerun 的固定成本。所以这里量的是"拿数据"的真实代价，
     # 不是 SQL 的代价——想分开看就对照日志里 load_sql 那条。
+    with perf("sig", warn_ms=60):
+        sig = db_sig()
     with perf("load", warn_ms=150):
-        df = load(data_ver())
+        df = load(sig, data_ver())
     # 本次会话里刚删掉的（缓存还没过期，库里那条还在），从内存里剔掉
     gone = st.session_state.get("gone") or set()
     if gone:
@@ -1404,7 +1552,7 @@ def main():
 
     # 「人物」独立成块：名字没填之前也显示，否则用户根本不知道有这个筛选
     with st.sidebar.expander("人物", expanded=True):
-        people, unnamed, unknown = face_people()
+        people, unnamed, unknown = face_people(data_ver())
         named_ids, unnamed_ids, unknown_ids = face_tag_ids(data_ver())
         # 多人匹配方式：默认 AND（同框）。原来固定用正则 | 拼接 = OR（任一），
         # 用户明确要求改成可选，且默认 AND。
@@ -1781,14 +1929,24 @@ def main():
         else:
             page = 1
         show = f.iloc[(page - 1) * page_size: page * page_size]
-        # download_button 的 data 参数是**在渲染时就要求值**的：每次 rerun 都会
-        # 把当前筛选结果整份 to_csv + 编码成 bytes，哪怕用户根本不点下载。
-        # 筛选结果几千行时这一笔能吃掉两三百毫秒，所以单独埋点盯着。
+        # download_button 的 data 参数是**在渲染时求值**的：每次 rerun 都会把
+        # 当前筛选结果整份 to_csv + 编码成 bytes，哪怕用户根本不点下载。
+        # 结果上万行时这一笔 1.6–1.8 秒（日志里的 `export 1773`），而它挂在
+        # 每一次筛选、翻页上。改成两段式：先点「准备导出」才编，编完再点下载。
         _t_exp = time.perf_counter()
-        st.download_button(
-            "⬇ 导出当前筛选结果（CSV）",
-            build_csv(csv_fingerprint(f, data_ver()), f, date.today().isoformat()),
-            file_name=f"选片清单_{date.today()}.csv", mime="text/csv")
+        _fp = csv_fingerprint(f, data_ver())
+        if st.button("⬇ 准备导出 CSV", key="csv_make",
+                     help="把当前筛选结果编成 CSV。点一下才编，这样平时筛选不用为它等待。"):
+            st.session_state["csv_fp"] = _fp
+            with st.spinner("正在生成 CSV…"):
+                st.session_state["csv_bytes"] = build_csv(
+                    _fp, f, date.today().isoformat())
+        if (st.session_state.get("csv_fp") == _fp
+                and st.session_state.get("csv_bytes")):
+            st.download_button(
+                f"💾 下载 选片清单_{date.today()}.csv",
+                st.session_state["csv_bytes"],
+                file_name=f"选片清单_{date.today()}.csv", mime="text/csv")
         if PERF_ON:
             _PERF["export"] = (time.perf_counter() - _t_exp) * 1000
         render_cards(show, 5, "g")

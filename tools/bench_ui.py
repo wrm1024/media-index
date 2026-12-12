@@ -53,6 +53,8 @@ def timed(label: str, at: AppTest, fn=None) -> float:
 
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--app", default=APP,
+                    help="要测的脚本路径，默认 app.py（改成备份可做改前/改后对比）")
     ap.add_argument("--rounds", type=int, default=1,
                     help="重复几轮取中位数（缓存已经在第一轮建立，后续轮次更接近日常手感）")
     args = ap.parse_args()
@@ -62,7 +64,7 @@ def main():
     for r in range(args.rounds):
         print(f"\n===== 第 {r+1} 轮 =====")
         t0 = time.perf_counter()
-        at = AppTest.from_file(APP, default_timeout=600)
+        at = AppTest.from_file(args.app, default_timeout=600)
         at.run()
         cold = ms(t0)
         if at.exception:
