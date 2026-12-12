@@ -90,22 +90,27 @@ _k32.CreateMutexW.restype = wintypes.HANDLE
 _k32.CloseHandle.argtypes = [wintypes.HANDLE]
 
 
-def acquire_lock():
+def acquire_lock(name: str = MUTEX_NAME):
     """拿到锁返回句柄（要一直拿着直到进程结束），拿不到返回 None。
 
     **用命名互斥体，不用文件锁。** 踩过：msvcrt.locking 在 Windows 上对
     「另一个进程用 open("a+b") 打开的同一文件」并不互斥（实测 B 进程照样
     拿到锁），拿它当互斥量等于没有。命名互斥体是内核对象：进程无论怎么死
     （Ctrl+C、任务管理器结束、断电重启）系统都会释放，不会留下僵尸锁。
+
+    name 可传：自测用独立名字，免得和真实运行的实例撞名，出现「测试失败但
+    其实系统没毛病」的假警报（真实互斥还是要用默认名）。
     """
     ctypes.set_last_error(0)              # 防上一次调用残留的 183 被误判成「已存在」
-    h = _k32.CreateMutexW(None, False, MUTEX_NAME)
+    h = _k32.CreateMutexW(None, False, name)
     if not h:
         return None                       # 内核对象都建不出来，别硬跑
     if ctypes.get_last_error() == ERROR_ALREADY_EXISTS:
         _k32.CloseHandle(h)
         return None
     # 顺手把持锁者写进文件，纯给人看（--status / 撞车时提示是谁在跑）
+    if name != MUTEX_NAME:
+        return h
     try:
         LOGS.mkdir(exist_ok=True)
         LOCK.write_text(f"pid={os.getpid()} {datetime.now():%Y-%m-%d %H:%M:%S}\n",

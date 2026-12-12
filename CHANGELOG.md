@@ -5,6 +5,31 @@
 
 ## [Unreleased]
 
+## [1.6.1] - 2026-12-12
+
+修 1.6.0 装不上的问题：注册时报「任务 XML 包含格式不正确或超出范围的值」。
+
+### 修复
+
+- **计划任务 XML 去掉 `RestartOnFailure`**：schema 里 `restartType/Count` 是
+  `unsignedByte` 且 `minInclusive=1`，写 `0`（当时想表达"不重启"）会让整份 XML 作废，
+  schtasks 只回一句 0x80041318 的笼统报错。不重启的正确写法是**不写这个元素**。
+- **注册前先做 schema 自检**（`install_daily_task.check_xml()`）：检查 `<Settings>` 下有没有
+  自创元素、`RestartOnFailure/Count` 是否 ≥1、`Interval` 是否落在 `PT1M~P31D`、
+  `Priority` 是否 0~10、`DaysInterval` 是否 1~365、`StartBoundary` 是否 ISO 时间、
+  `Principal/UserId` 是否在。报错能指名道姓，不用再猜。
+- **新增 `--simple` 退路**：用 `schtasks /create /sc daily /st HH:MM /it` 直接注册，
+  绕开 XML（代价：设不了 `StartWhenAvailable` 和电池策略）。
+
+### 变更
+
+- `tools/test_daily_task.py` 扩到 30 项，新增：不写 `RestartOnFailure`、生成物过
+  `check_xml`、自检能拦下 `Count=0` 与自创元素、动作路径带引号。
+- 互斥锁 `acquire_lock()` 支持自定义名字：自测用测试专用名，不再和真实运行的实例撞名。
+  测试里跨进程那段也改用**本进程没碰过的新名字**——同一个名字 `CloseHandle` 后紧接着再
+  创建，内核可能还处于「已删除、名字未消失」的短暂状态，创建方会拿到 183，看着像
+  「锁没释放」，其实是竞态，会把回归测试搞成随机红。
+
 ## [1.6.0] - 2026-12-12
 
 把「每天手动双击 update_daily.bat」变成计划任务自动跑，且**全程不弹窗口**。

@@ -43,28 +43,55 @@ def check(cond: bool, what: str, detail: str = "") -> None:
 
 
 # ------------------------------------------------------------------ 1. 互斥
+CHILD_CODE = ("import sys,time; sys.path.insert(0,'tools'); import daily_runner as d;"
+              "h=d.acquire_lock(sys.argv[1]);"
+              "print('L' if h else 'X', flush=True); time.sleep(3)")
+
+
+def _child_verdict(name: str):
+    """起个子进程让它抢同名互斥体，返回 (子进程的结论 'L'/'X', 子进程对象)。"""
+    import subprocess
+    p = subprocess.Popen([sys.executable, "-c", CHILD_CODE, name],
+                         cwd=str(HERE), stdout=subprocess.PIPE, text=True)
+    return p.stdout.readline().strip(), p
+
+
 def test_lock() -> None:
     print("\n[1] 互斥锁（命名互斥体）")
-    h = dr.acquire_lock()
+    # 用测试专用的名字：真实名字被任何残留的 runner 占着时，这里会假失败，
+    # 而「测试偶尔红一下」比不测还糟——人久了就不看结果了。
+    import os
+    base = f"Local\\MediaIndex-DailyTest-{os.getpid()}"
+
+    # 同一进程内：拿得到、挡得住、放得掉
+    h = dr.acquire_lock(base)
     check(h is not None, "第一次能拿到锁")
-    check(dr.acquire_lock() is None, "持锁期间第二次拿不到",
+    check(dr.acquire_lock(base) is None, "持锁期间第二次拿不到",
           "同名互斥体没起作用，两个实例会同时跑")
     dr.release_lock(h)
-    h2 = dr.acquire_lock()
+    h2 = dr.acquire_lock(base)
     check(h2 is not None, "释放后能再次拿到")
     dr.release_lock(h2)
-    # 跨进程验证（同进程里 CreateMutexW 也是同名判断，但跨进程才是真实场景）
-    import subprocess
-    p = subprocess.Popen([sys.executable, "-c",
-                          "import sys,time; sys.path.insert(0,'tools');"
-                          "import daily_runner as d; h=d.acquire_lock();"
-                          "print('L' if h else 'X', flush=True); time.sleep(4)"],
-                         cwd=str(HERE), stdout=subprocess.PIPE, text=True)
-    time.sleep(1.5)
-    blocked = dr.acquire_lock() is None
-    got = p.stdout.readline().strip()
+
+    # 方向 A：本进程持锁 → 子进程必须被挡
+    name_a = base + "-a"
+    h = dr.acquire_lock(name_a)
+    got, p = _child_verdict(name_a)
+    dr.release_lock(h)
     p.wait(timeout=20)
-    check(got == "L" and blocked, "另一个进程持锁时本进程被挡住")
+    check(got == "X", "本进程持锁时子进程拿不到", f"子进程说 {got!r}")
+
+    # 方向 B：子进程持锁 → 本进程必须被挡
+    # 这里**必须**用本进程没碰过的新名字。踩过：同一个名字 CloseHandle 之后
+    # 紧接着再创建，内核可能仍处于「已删除、名字还没消失」的短暂状态，创建方
+    # 会拿到 ERROR_ALREADY_EXISTS(183)——看着像「锁没释放」，其实是竞态。
+    # 换成新名字，测的就是「互斥本身」，不会被这个竞态搞成随机红。
+    name_b = base + "-b"
+    got, p = _child_verdict(name_b)
+    blocked = dr.acquire_lock(name_b) is None
+    p.wait(timeout=20)
+    check(got == "L" and blocked, "子进程持锁时本进程被挡住",
+          f"子进程说 {got!r}，本进程 blocked={blocked}")
 
 
 # ------------------------------------------------------------------ 2. 编码
@@ -124,6 +151,22 @@ def test_task_xml() -> None:
     xml2 = inst.build_xml("07:05", False, False)
     check("07:05:00" in xml2 and "--with-caption" not in xml2,
           "--time 与 --no-caption 生效")
+
+    # 2026-12-12 踩过：RestartOnFailure/Count=0 被 schtasks 拒（0x80041318
+    # 「格式不正确或超出范围的值」，且不说是哪个元素）。schema 里 Count 最小值是 1。
+    check("RestartOnFailure" not in xml, "不写 RestartOnFailure（Count 最小 1，写 0 整份作废）")
+    check(not inst.check_xml(xml), "生成物通过 check_xml 的 schema 自检",
+          str(inst.check_xml(xml)))
+    bad = xml.replace("</Settings>",
+                      "    <RestartOnFailure><Interval>PT30M</Interval><Count>0</Count>"
+                      "</RestartOnFailure>\n  </Settings>")
+    check(any("Count" in p for p in inst.check_xml(bad)),
+          "自检能拦下 Count=0", str(inst.check_xml(bad)))
+    bad2 = xml.replace("</Settings>", "    <Foo>1</Foo>\n  </Settings>")
+    check(any("Foo" in p for p in inst.check_xml(bad2)),
+          "自检能拦下自创元素", str(inst.check_xml(bad2)))
+    check('"D:\\media-index\\tools\\daily_runner.py"' in xml
+          or '"-u "' in xml, "解释器与脚本路径带引号（防空格路径）")
 
 
 # ------------------------------------------------------------------ 5. bat 退出码
