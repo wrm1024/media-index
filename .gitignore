@@ -17,6 +17,7 @@ index.db-shm
 *.db-shm
 thumbs/
 frames/
+previews/
 faces_out/
 models/
 pkg/

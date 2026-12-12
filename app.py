@@ -30,6 +30,8 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
+import video_preview as VP
+
 HERE = Path(__file__).resolve().parent
 DB = HERE / "index.db"
 
@@ -614,6 +616,7 @@ def render_cards(sub: pd.DataFrame, ncol: int, key_prefix: str):
         cols = st.columns(ncol)
         for c, r in zip(cols, chunk):
             with c:
+                aid0 = int(r["id"])
                 if r["thumb"]:
                     _t1 = time.perf_counter()
                     st.image(r["thumb"], width="stretch")
@@ -625,6 +628,13 @@ def render_cards(sub: pd.DataFrame, ncol: int, key_prefix: str):
                         "display:flex;align-items:center;justify-content:center;"
                         "color:#888;font-size:12px'>无缩略图</div>",
                         unsafe_allow_html=True)
+                # 视频才有「预览全片」：点开弹窗看 12 张覆盖全片的抽帧图。
+                # 图片（照片/raw/Live 的照片部分）保持原样，不显示这个按钮。
+                if r.get("kind") == "video":
+                    if st.button("🎞 预览全片", key=f"{key_prefix}prev_{aid0}",
+                                 use_container_width=True,
+                                 help="弹出 12 张覆盖全片的抽帧图，快速看完整段视频"):
+                        st.session_state["preview_id"] = aid0
                 scores = " ".join(
                     f"{tag}{int(r[col])}" if _ok(r[col]) else f"{tag}-"
                     for tag, col in (("E", "exposure_score"), ("S", "sharpness_score"),
@@ -674,6 +684,8 @@ def render_cards(sub: pd.DataFrame, ncol: int, key_prefix: str):
         edit_dialog(int(st.session_state["edit_id"]))
     if st.session_state.get("del_id"):
         delete_dialog(int(st.session_state["del_id"]))
+    if st.session_state.get("preview_id"):
+        video_preview_dialog(int(st.session_state["preview_id"]))
 
 
 def copy_files(df_sel: pd.DataFrame, dest: Path, on_progress=None):
@@ -1047,6 +1059,56 @@ def save_manual(asset_id: int, values: dict) -> dict:
 
     write_with_retry(_do)
     return changes
+
+
+@st.dialog("🎞 视频预览 · 12 帧看全片", width="large")
+def video_preview_dialog(asset_id: int):
+    """点卡片上「🎞 预览全片」弹出：12 张覆盖全片的抽帧图，4×3 网格。
+
+    帧按视频时长均匀取样（ffmpeg fps=12/duration），存 previews/ 供下次秒开。
+    首次打开要等几秒抽帧（SDR 约 2s / HDR 约 5s），有 spinner 提示。
+    HDR 视频复用 stage2 的 tone mapping，颜色和缩略图一致，不会这里彩色那里发灰。
+    """
+    con = db_conn()
+    try:
+        row = con.execute(
+            "SELECT name, full_path, duration, vcodec FROM assets WHERE id=?",
+            (asset_id,)).fetchone()
+    finally:
+        con.close()
+    if not row:
+        st.error("这条素材不在库里了")
+        return
+    name, full_path, duration, vcodec = row
+
+    st.markdown(f"**{name}**")
+    st.caption(f"{float(duration or 0):.1f} 秒 · 12 帧覆盖全片 · 点开后缓存，下次秒开")
+
+    cached = VP.preview_frames(asset_id)
+    if cached:
+        frames = cached
+    else:
+        with st.spinner("首次生成预览：正在抽取 12 帧（约 2–6 秒）…"):
+            frames = VP.ensure_preview(asset_id, full_path, float(duration or 0), vcodec)
+        if frames is None:
+            st.error("抽帧失败：原文件读不到，或视频编码无法解码。"
+                     "（可先确认 NAS 映射是否正常）")
+            if st.button("关闭", key=f"prevfail_{asset_id}"):
+                st.session_state.pop("preview_id", None)
+                st.rerun()
+            return
+
+    # 4 列 × 3 行，每张下面标时间点
+    dur = float(duration or 0)
+    cols = st.columns(4)
+    for i, fp in enumerate(frames):
+        with cols[i % 4]:
+            st.image(str(fp), width="stretch")
+            st.caption(f"{dur * (i + 0.5) / len(frames):.1f}s")
+
+    if st.button("关闭预览", key=f"prevclose_{asset_id}", use_container_width=True):
+        st.session_state.pop("preview_id", None)
+        st.rerun()
 
 
 @st.dialog("确认删除")
