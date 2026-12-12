@@ -1,9 +1,13 @@
-"""验证「人物」这一整条链路：命名 → 存库 → 按人名筛照片。
-
-这是需求 (6) 的验收标准。光看页签在不在没有意义，
-用户真正要的是"我填了名字，之后能按人名搜出这个人的照片"。
+"""验证「人物」整条链路：打标（已打标 / 不认识）→ 存库 → 按人名或按组筛照片。
 
     venv\\Scripts\\python.exe tools\\test_people.py
+
+覆盖三件事：
+  1. 填名字 → faces.name 写库 → 左侧按人名能筛到；
+  2. 勾「⛔ 不认识」→ name 变哨兵值「不认识」→ 不再出现在人名列表里；
+  3. 三个分组选项（已打标 / 未打标 / 不认识）都能单独筛，且计数对得上。
+
+测试会改真实库里的一个簇，跑完（含断言失败）一定清回 NULL。
 """
 from __future__ import annotations
 
@@ -20,6 +24,7 @@ import app  # noqa: E402  复用同一个门牌号（DB 路径）
 from streamlit.testing.v1 import AppTest  # noqa: E402
 
 TEST_NAME = "测试甲"
+WHO_LABEL = "按人物 / 打标状态筛选"
 
 
 def cards(at) -> int:
@@ -31,86 +36,139 @@ def cards(at) -> int:
     return -1
 
 
+def panel(at):
+    """切到「👤 人物」页签（segmented_control 的 options 会去掉 emoji）。"""
+    seg = [s for s in at.get("segmented_control") if s.key == "main_tab"]
+    assert seg, "没找到页签条"
+    labels = [str(o) for o in seg[0].options]
+    assert any("人物" in l for l in labels), "有聚类结果但没显示人物页签"
+    seg[0].set_value("👤 人物").run()
+    assert not at.exception, at.exception
+
+
+def set_group(at, name: str):
+    sc = [s for s in at.get("segmented_control") if s.key == "people_group"]
+    assert sc, "人物页没有分组切换控件"
+    sc[0].set_value(name).run()
+    assert not at.exception, at.exception
+
+
+def save(at):
+    submit = [b for b in at.button if "保存打标" in (b.label or "")]
+    assert submit, "没找到「保存打标」按钮"
+    submit[0].click().run()
+    assert not at.exception, at.exception
+
+
+def cleanup(con, cid: int):
+    """把测试簇清回未打标。WAL 被后台任务抢锁时要重试，否则库里留假名字。"""
+    for attempt in range(8):
+        try:
+            con.execute("UPDATE faces SET name=NULL WHERE cluster_id=?", (cid,))
+            con.commit()
+            return
+        except sqlite3.OperationalError as e:
+            if "locked" not in str(e).lower() or attempt == 7:
+                raise
+            time.sleep(0.6 * (attempt + 1))
+
+
 def main():
     con = sqlite3.connect(app.DB, timeout=30)
+    # 用「最大的未打标簇」做测试：人物页默认就停在待打标组，第一页第一个就是它
     row = con.execute("""
         SELECT cluster_id, COUNT(*) n, COUNT(DISTINCT asset_id) na
-        FROM faces WHERE cluster_id > 0
+        FROM faces WHERE cluster_id > 0 AND (name IS NULL OR name = '')
         GROUP BY cluster_id ORDER BY n DESC LIMIT 1""").fetchone()
     if not row:
-        sys.exit("还没有聚类结果，先跑 tools/cluster_faces.py")
+        sys.exit("没有待打标的簇，这个测试没得测（可能全打完了）")
     cid, n, na = row
-    print(f"用最大的簇做测试：人 {cid}，{n} 张脸 / {na} 个素材")
+    print(f"用最大的未打标簇做测试：人 {cid}，{n} 张脸 / {na} 个素材")
 
     at = AppTest.from_file(str(HERE / "app.py"), default_timeout=300)
     at.run()
     assert not at.exception, at.exception
-    # 页签条已从 st.tabs 换成 segmented_control（tabs 会执行所有页签内容，
-    # 150 张卡片整页重绘 5 秒）。先切到「人物」页签，输入框才会渲染出来。
-    seg = [s for s in at.get("segmented_control") if s.key == "main_tab"]
-    assert seg, "没找到页签条"
-    labels = [str(o) for o in seg[0].options]
-    print("页签：", labels)
-    assert any("人物" in l for l in labels), "有聚类结果但没显示人物页签"
-    # AppTest 把 options 里的 emoji 去掉了，但 set_value 要传原始值（带 emoji）
-    raw = [o for o in ("👤 人物", "人物")][0]
-    seg[0].set_value(raw).run()
-    assert not at.exception, at.exception
-
     before = cards(at)
+    panel(at)
 
-    # 1) 命名
-    ti = [t for t in at.text_input if t.key == f"nm_{cid}"]
-    assert ti, f"人物页签里没找到 nm_{cid} 输入框"
-    ti[0].set_value(TEST_NAME)
-    submit = [b for b in at.button if "保存名字" in (b.label or "")]
-    assert submit, "没找到保存按钮"
-    submit[0].click().run()
-    assert not at.exception, at.exception
-
-    saved = con.execute("SELECT COUNT(*) FROM faces WHERE cluster_id=? AND name=?",
-                        (cid, TEST_NAME)).fetchone()[0]
-    print(f"  {'✓' if saved == n else '✗'} 名字写库：{saved}/{n} 张脸有了名字")
-    assert saved == n, "保存后库里名字数量不对"
-
-    # 2) 左侧「人物」筛选出现，并按名字搜
-    #    整段包 try/finally：断言一失败也要把测试名字清掉，不能留假数据在库里
     try:
-        who = [m for m in at.multiselect if m.label == "按人名筛选"]
-        if not who:
-            sys.exit("侧栏没有「按人名筛选」多选")
-        # options 是 format_func 处理过的显示值，形如「测试甲（494）」，不能整串相等比较
-        opts = [str(o) for o in who[0].options]
-        hit = any(o.startswith(TEST_NAME) for o in opts)
-        print(f"  {'✓' if hit else '✗'} 侧栏人物列表含「{TEST_NAME}」：{opts[:6]}"
-              f"{' …' if len(opts) > 6 else ''}")
-        assert hit
+        # 1) 填名字 → 已打标
+        ti = [t for t in at.text_input if t.key == f"nm_{cid}"]
+        if not ti:
+            print("  调试：seg=", [(s.key, s.value) for s in at.get("segmented_control")])
+            print("  调试：text_input keys=", [t.key for t in at.text_input][:12])
+            print("  调试：info=", [i.value[:60] for i in at.info][:3])
+        assert ti, f"待打标页第一页里没找到 nm_{cid} 输入框"
+        ti[0].set_value(TEST_NAME)
+        save(at)
 
+        saved = con.execute(
+            "SELECT COUNT(*) FROM faces WHERE cluster_id=? AND name=?",
+            (cid, TEST_NAME)).fetchone()[0]
+        print(f"  {'✓' if saved == n else '✗'} 名字写库：{saved}/{n} 张脸有了名字")
+        assert saved == n, "保存后库里名字数量不对"
+
+        who = [m for m in at.multiselect if m.label == WHO_LABEL]
+        assert who, f"侧栏没有「{WHO_LABEL}」多选"
+        opts = [str(o) for o in who[0].options]
+        assert any(o.startswith(TEST_NAME) for o in opts), f"人名列表里没有 {TEST_NAME}"
+        assert any(o.startswith(app.GROUP_NAMED) for o in opts), "缺少「已打标」分组选项"
+        assert any(o.startswith(app.GROUP_UNNAMED) for o in opts), "缺少「未打标」分组选项"
+        print(f"  ✓ 侧栏选项含人名与三个分组：{opts[:3]} … {opts[-2:]}")
+
+        # 按人名筛
         who[0].set_value([TEST_NAME]).run()
         assert not at.exception, at.exception
         after = cards(at)
         print(f"  {'✓' if 0 < after < before else '✗'} 按人名筛：{before:,} → {after:,}")
-        # 差个一两张是正常的：侧栏还有默认的画质门槛、只看有 GPS 之类的条件，
-        # 这个人的个别照片可能正好被那些条件挡掉。要求"筛完只剩这个人的素材"而不是
-        # 要求数字完全相等，才是真正想验证的东西。
-        assert abs(after - na) <= 3, f"应该大约剩下这个人的 {na} 个素材，实际 {after}"
+        # 差一两张正常：默认门槛/类型等条件可能挡掉个别素材
+        assert abs(after - na) <= 3, f"应该大约剩下 {na} 个素材，实际 {after}"
+
+        # 2) 勾「不认识」
+        # 已打标组有 900 多组，直接翻页找不到刚命名的那个：用搜索框定位，
+        # 顺便验证「按名字搜索」这条捷径（这就是为了不再一页页翻）。
+        set_group(at, "已打标")
+        q = [t for t in at.text_input if t.key == "people_q"]
+        assert q, "人物页没有「按名字搜索」输入框"
+        q[0].set_value(TEST_NAME).run()
+        assert not at.exception, at.exception
+        ck = [c for c in at.checkbox if c.key == f"unk_{cid}"]
+        assert ck, f"搜索「{TEST_NAME}」后仍没找到 unk_{cid} 勾选框"
+        ck[0].set_value(True)
+        save(at)
+        n_unk = con.execute("SELECT COUNT(*) FROM faces WHERE cluster_id=? AND name=?",
+                            (cid, app.UNKNOWN_PERSON)).fetchone()[0]
+        print(f"  {'✓' if n_unk == n else '✗'} 标不认识：{n_unk}/{n} 张脸写库")
+        assert n_unk == n, "勾了不认识却没写进库"
+
+        who = [m for m in at.multiselect if m.label == WHO_LABEL]
+        opts = [str(o) for o in who[0].options]
+        assert not any(o.startswith(TEST_NAME) for o in opts), \
+            "标了不认识，人名列表里还有它"
+        unk_opt = [o for o in opts if o.startswith(app.GROUP_UNKNOWN)]
+        assert unk_opt, "缺少「不认识」分组选项"
+        print(f"  ✓ 不认识已从人名列表移除，分组选项：{unk_opt[0]}")
+
+        # 按分组筛「不认识」：应命中这个簇的 na 个素材
+        who[0].set_value([app.GROUP_UNKNOWN]).run()
+        assert not at.exception, at.exception
+        got = cards(at)
+        print(f"  {'✓' if abs(got - na) <= 3 else '✗'} 按「不认识」组筛：{got:,}（期望≈{na}）")
+        assert abs(got - na) <= 3, "按不认识分组筛出来的数量不对"
+
+        # 3) 「未打标」组还能筛（把测试簇摘掉后，其余未打标脸照旧在里面）
+        who = [m for m in at.multiselect if m.label == WHO_LABEL]
+        who[0].set_value([app.GROUP_UNNAMED]).run()
+        assert not at.exception, at.exception
+        got_todo = cards(at)
+        print(f"  ✓ 按「未打标」组筛：{got_todo:,} 个素材")
+        assert got_todo > 0, "未打标组筛不出东西"
     finally:
-        # 收尾：把测试名字清掉，别把假数据留在库里。
-        # 清理本身也要重试：后台描述任务在跑时 WAL 会抢排他锁，
-        # busy_timeout 那时不管用，不重试就会留一堆假名字在库里。
-        for attempt in range(8):
-            try:
-                con.execute("UPDATE faces SET name=NULL WHERE cluster_id=?", (cid,))
-                con.commit()
-                break
-            except sqlite3.OperationalError as e:
-                if "locked" not in str(e).lower() or attempt == 7:
-                    raise
-                time.sleep(0.6 * (attempt + 1))
+        cleanup(con, cid)
         left = con.execute("SELECT COUNT(*) FROM faces WHERE name IS NOT NULL").fetchone()[0]
-        print(f"  ✓ 已清理测试数据，库里剩余已命名脸 {left} 张")
+        print(f"  ✓ 已清理测试数据，库里剩余已打标脸 {left} 张")
         con.close()
-    print("\n[通过] 人物识别链路：命名 → 存库 → 按人名筛选")
+    print("\n[通过] 人物打标链路：已打标 / 不认识 → 存库 → 按人名与按组筛选")
 
 
 if __name__ == "__main__":

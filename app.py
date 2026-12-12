@@ -112,6 +112,21 @@ CLIP_SRC = str(_local_clip) if (_local_clip / "config.json").exists() else CLIP_
 # 复制素材的默认目标。放在用户目录下比较直观，也能自己改。
 DEFAULT_DEST = str(Path.home() / "Pictures" / "素材挑选")
 
+# ---- 人物打标状态
+# faces.name 有三态：有名字 / 空（检测到但没打标）/ 哨兵名 UNKNOWN_PERSON（明确「不认识」）。
+# 为什么「不认识」也写进 name 而不是另开表：cluster_faces 重聚类时按 face id 把旧名字
+# 继承到新簇（tools/cluster_faces.py:134），写进 name 才跟着走，另开表就会丢。
+UNKNOWN_PERSON = "不认识"
+# 用户手填这些词一律归一成哨兵值，免得「陌生人」「路人」各成一派、筛不出来
+UNKNOWN_ALIASES = {"不认识", "不认识的人", "陌生人", "路人", "路人甲",
+                   "未知", "不知道", "无关"}
+
+# 侧栏筛选里的三个「分组」选项：不是人名，选中即按组筛（整组一键选中，不用翻页找）
+GROUP_NAMED = "✅ 已打标"
+GROUP_UNNAMED = "❓ 未打标"
+GROUP_UNKNOWN = "⛔ 不认识"
+TAG_GROUPS = (GROUP_NAMED, GROUP_UNNAMED, GROUP_UNKNOWN)
+
 SCORE_LABELS = {
     "exposure_score": "曝光",
     "sharpness_score": "清晰度",
@@ -260,14 +275,18 @@ def load(ver: int = 0, limit: int = 200000) -> pd.DataFrame:
     except Exception:      # geo 表还没建（没跑过 tools/build_geo.py）
         geo = pd.DataFrame(columns=["lat_r", "lon_r", "label", "prov"])
     # 人脸：有人脸表就用，没有就建空列，界面统一按"没有人脸数据"处理
+    # 「不认识」（哨兵名）不进 face_names：它不是一个人名，混进去会让详情里
+    # 显示"人物 不认识"，也会污染按人名搜索。单独出一列 unknown_faces 供详情说明。
     try:
         faces = pd.read_sql_query(
-            "SELECT asset_id, GROUP_CONCAT(name, '、') AS people "
+            "SELECT asset_id, "
+            "  GROUP_CONCAT(CASE WHEN name <> ? THEN name END, '、') AS people, "
+            "  SUM(CASE WHEN name = ? THEN 1 ELSE 0 END) AS unknown_faces "
             "FROM faces WHERE name IS NOT NULL AND name <> '' "
-            "GROUP BY asset_id", con)
+            "GROUP BY asset_id", con, params=(UNKNOWN_PERSON, UNKNOWN_PERSON))
         faces = faces.rename(columns={"people": "face_names"})
     except Exception:
-        faces = pd.DataFrame(columns=["asset_id", "face_names"])
+        faces = pd.DataFrame(columns=["asset_id", "face_names", "unknown_faces"])
     # 扫描台账：详情里要区分「没检测到人脸」和「有脸但还没起名」，
     # 否则没命名的那 756 张脸会显示成"未识别"，看着像功能没工作
     try:
@@ -311,6 +330,7 @@ def load(ver: int = 0, limit: int = 200000) -> pd.DataFrame:
         df = df.drop(columns=["asset_id"])
     else:
         df["face_names"] = None
+        df["unknown_faces"] = 0
     if not scan.empty:
         df = df.merge(scan, left_on="id", right_on="asset_id", how="left")
         df = df.drop(columns=["asset_id"])
@@ -395,17 +415,21 @@ def face_clusters(ver: int = 0):
 
 
 def face_people():
-    """侧栏「人物」筛选用：返回（人名 -> 素材数, 还没起名的簇数）。
+    """侧栏「人物」筛选用：返回（人名 -> 素材数, 未命名簇数, 不认识簇数）。
 
     为什么不从 df 里拿：df 只带「已命名」的 face_names，一个名字都没填时
     df 里这一列全是空，侧栏那块筛选就整块消失了——用户会以为功能没做。
     这里直接看聚类结果，没命名也能提示「还有 N 组待命名」。
+
+    哨兵名 UNKNOWN_PERSON（不认识）不算人名，单独计数：它是个筛选维度，不是一个人。
     """
     clusters, _ = face_clusters(data_ver())
     people: dict[str, int] = {}
-    unnamed = 0
+    unnamed = unknown = 0
     for _cid, _n, na, nm in clusters:
-        if nm:
+        if nm == UNKNOWN_PERSON:
+            unknown += 1
+        elif nm:
             people[nm] = people.get(nm, 0) + int(na)
         else:
             unnamed += 1
@@ -425,9 +449,58 @@ def face_people():
     for (s,) in rows:
         for n in str(s).replace("，", "、").replace(",", "、").split("、"):
             n = n.strip()
-            if n:
+            if n and n not in UNKNOWN_ALIASES:
                 people[n] = people.get(n, 0) + 1
-    return people, unnamed
+    return people, unnamed, unknown
+
+
+@st.cache_data(ttl=120)
+def face_tag_ids(ver: int = 0):
+    """三种打标状态各自对应哪些素材 id：已打标 / 未打标 / 不认识。
+
+    按「素材」而不是「簇」算：同一张照片里既有认识的人、又有没打标的路人时，
+    它同时属于「已打标」和「未打标」两个组——这符合用户直觉（这张里既有张三、
+    也有没认出来的脸），比强行二分好。
+    键只看 ver，理由见 load()：名字先进 -wal，主库 mtime 不变。
+    """
+    con = db_conn()
+    try:
+        # 一条查询搞定三种状态：faces 有 emb BLOB，一次全表扫 150ms 左右，
+        # 分三条 SQL 就是 450ms（每次 data_ver 变都要重算一次）。
+        # GROUP BY asset_id 后取 MAX(0/1) 就是「这张图有没有这类脸」。
+        rows = con.execute(
+            "SELECT asset_id, "
+            "  MAX(CASE WHEN name IS NOT NULL AND name<>'' AND name<>? THEN 1 ELSE 0 END), "
+            "  MAX(CASE WHEN name=? THEN 1 ELSE 0 END), "
+            "  MAX(CASE WHEN cluster_id>0 AND (name IS NULL OR name='') THEN 1 ELSE 0 END) "
+            "FROM faces GROUP BY asset_id",
+            (UNKNOWN_PERSON, UNKNOWN_PERSON)).fetchall()
+        named = {r[0] for r in rows if r[1]}
+        unknown = {r[0] for r in rows if r[2]}
+        unnamed = {r[0] for r in rows if r[3]}
+    except sqlite3.OperationalError:
+        named, unknown, unnamed = set(), set(), set()
+    finally:
+        con.close()
+    # 单张手填的人名（manual_edit）也算「已打标」，否则按组筛会漏掉这些照片
+    con = db_conn()
+    try:
+        for aid, s in con.execute(
+                "SELECT asset_id, face_names FROM manual_edit "
+                "WHERE face_names IS NOT NULL AND face_names <> ''"):
+            if str(s).strip() not in UNKNOWN_ALIASES:
+                named.add(aid)
+    except sqlite3.OperationalError:
+        pass
+    finally:
+        con.close()
+    return named, unnamed, unknown
+
+
+def _norm_person_name(s: str) -> str:
+    """把手填的人名归一：别名（陌生人/路人…）统一成哨兵值，空串返回空串。"""
+    s = (s or "").strip()
+    return UNKNOWN_PERSON if s in UNKNOWN_ALIASES else s
 
 
 def _has_faces() -> bool:
@@ -534,8 +607,18 @@ def detail_block(r: dict):
                      + (f"　{' · '.join(exif)}" if exif else ""))
 
     people = r["face_names"]
+    # 详情行拿到的是 dict（to_dict("records")），不是 Series：用 get 别用 index
+    try:
+        unk = int(r.get("unknown_faces") or 0)
+    except (TypeError, ValueError):
+        unk = 0
     if _ok(people) and people:
         lines.append(f"**人物**　👤 {people}")
+        if unk:
+            lines.append(f"**另有**　⛔ {unk} 张人脸标记为「不认识」")
+    elif _ok(r["face_n"]) and r["face_n"] and unk and unk >= int(r["face_n"]):
+        # 全部脸都被标成「不认识」：这是用户的判断，不是漏检，别提示去命名
+        lines.append(f"**人物**　⛔ {unk} 张人脸标记为「不认识」")
     elif _ok(r["face_n"]) and r["face_n"]:
         # 有脸但还没在「人物」页签起名：说清楚，别让用户以为没检测出来
         lines.append(f"**人物**　检测到 {int(r['face_n'])} 张人脸，尚未命名"
@@ -1321,26 +1404,51 @@ def main():
 
     # 「人物」独立成块：名字没填之前也显示，否则用户根本不知道有这个筛选
     with st.sidebar.expander("人物", expanded=True):
-        people, unnamed = face_people()
+        people, unnamed, unknown = face_people()
+        named_ids, unnamed_ids, unknown_ids = face_tag_ids(data_ver())
         # 多人匹配方式：默认 AND（同框）。原来固定用正则 | 拼接 = OR（任一），
         # 用户明确要求改成可选，且默认 AND。
         who_mode = st.radio(
             "多个人名的关系", ["全部（AND·同框）", "任一（OR）"],
             horizontal=True, index=0,
-            help="选了多个名字时：全部=必须同时出现（同框）；任一=出现任意一个即可。",
+            help="选了多个名字时：全部=必须同时出现（同框）；任一=出现任意一个即可。"
+                 "分组选项（已打标/未打标/不认识）与名字之间永远是「并且」。",
             key="f_who_mode")
         who_and = who_mode.startswith("全部")
-        if people:
+
+        # 分组选项排在最前面：它们是三个「维度」，点一下整组就选中，
+        # 不用在几百个簇里翻页；人名排在后面（已打标的人才会有）。
+        group_n = {GROUP_NAMED: len(named_ids),
+                   GROUP_UNNAMED: len(unnamed_ids),
+                   GROUP_UNKNOWN: len(unknown_ids)}
+        options = [g for g in TAG_GROUPS if group_n[g]] + list(people)
+
+        def _who_label(p: str) -> str:
+            if p in group_n:
+                return f"{p}（{group_n[p]:,}）"
+            return f"{p}（{people[p]:,}）"
+
+        if options:
             who = st.multiselect(
-                "按人名筛选", list(people),
-                format_func=lambda p: f"{p}（{people[p]:,}）",
-                help="名字在「👤 人物」页签里填，填完这里就能选。",
+                "按人物 / 打标状态筛选", options,
+                format_func=_who_label,
+                help="已打标=簇里填过名字；未打标=检测到人脸但还没填名字（每组都要人工确认）；"
+                     "不认识=明确标记为不需要认识的人。"
+                     "名字在「👤 人物」页签里填，填完这里就能选。",
                 key="f_who")
         else:
             who = []
-        if unnamed:
-            st.caption(f"还有 {unnamed} 组人脸没起名字 → 打开「👤 人物」页签填写")
-        if not people and not unnamed:
+        # 分组不是人名，后面过滤要分开处理；先拆开，避免「不认识」被当成人名去匹配
+        who_names = [w for w in who if w not in group_n]
+        who_groups = [w for w in who if w in group_n]
+
+        if unnamed or unknown:
+            st.caption(
+                f"已打标 {len(people):,} 人 ｜ 未打标 {unnamed:,} 组"
+                f"（{len(unnamed_ids):,} 个素材）｜ 不认识 {unknown:,} 组"
+                f"（{len(unknown_ids):,} 个素材）")
+            st.caption("打标在「👤 人物」页签：填名字=已打标，勾「不认识」=排除掉")
+        elif not people:
             st.caption("还没有人脸数据。跑一次 `run_faces.bat` 就有了。")
 
     with st.sidebar.expander("地理信息", expanded=True):
@@ -1492,7 +1600,7 @@ def main():
         # full_path 不再并入关键词：已移交给「路径包含」输入框。否则输个年份
         # 能把整个目录都命中，和路径筛选功能重复、结果又多又不准。
         mask &= hit
-    if who:
+    if who_names:
         # face_names 自动来源用顿号连接，但手工修改（manual_edit）可能填成
         # 逗号/空格/斜杠分隔。边界用字符类兼容这几种，同时仍保证「张三」
         # 不误命中「张三丰」（边界必须是分隔符或字符串首尾）。
@@ -1500,12 +1608,23 @@ def main():
         sep = r"[、,，/;；\s]"
         fn = df["face_names"].fillna("")
         if who_and:
-            for w in who:
+            for w in who_names:
                 pat = rf"(?:^|{sep}){re.escape(w)}(?:{sep}|$)"
                 mask &= fn.str.contains(pat, regex=True, na=False)
         else:
-            pat = "|".join(rf"(?:^|{sep}){re.escape(w)}(?:{sep}|$)" for w in who)
+            pat = "|".join(rf"(?:^|{sep}){re.escape(w)}(?:{sep}|$)"
+                           for w in who_names)
             mask &= fn.str.contains(pat, regex=True, na=False)
+    # 打标状态分组：按素材取集合，和名字条件之间是「并且」。
+    # 同一张照片可以同时命中「已打标」和「未打标」（认识的人 + 没认出的路人），
+    # 这是有意的：两个组本来就是不同问题，不该互斥。
+    if who_groups:
+        if GROUP_NAMED in who_groups:
+            mask &= df["id"].isin(named_ids)
+        if GROUP_UNNAMED in who_groups:
+            mask &= df["id"].isin(unnamed_ids)
+        if GROUP_UNKNOWN in who_groups:
+            mask &= df["id"].isin(unknown_ids)
     if pick_prov:
         mask &= df["prov"].isin(pick_prov)
     if pick_loc:
@@ -1576,7 +1695,12 @@ def main():
         active.append(f"关键词『{kw.strip()}』")
     if who:
         who_join = " AND " if who_and else " OR "
-        active.append("人物=" + who_join.join(who))
+        # 名字之间用选定的关系，分组用「+」（都是并且），别让人误以为分组也参与 OR
+        parts = []
+        if who_names:
+            parts.append(who_join.join(who_names))
+        parts.extend(who_groups)
+        active.append("人物=" + " + ".join(parts))
     if pick_prov:
         active.append("省=" + "/".join(pick_prov))
     if pick_loc:
@@ -1719,24 +1843,67 @@ def main():
     if has_faces and cur_tab == tab_names[3]:
         if True:
             clusters, reps = face_clusters(data_ver())
-            named = sum(1 for c in clusters if c[3])
-            st.markdown(f"**识别出 {len(clusters):,} 个人**，已命名 {named:,} 个。"
-                        f"填名字 → 保存，之后就能在左侧「人物」里按名字筛照片。")
-            if not named:
-                st.info("先从上到下给认识的人填名字。名字存进索引库，下次打开还在。"
-                        "不认识的人可以留空，不影响其他功能。")
+            n_named = sum(1 for c in clusters if c[3] and c[3] != UNKNOWN_PERSON)
+            n_unk = sum(1 for c in clusters if c[3] == UNKNOWN_PERSON)
+            n_todo = len(clusters) - n_named - n_unk
+            st.markdown(
+                f"**识别出 {len(clusters):,} 组人脸**："
+                f"已打标 {n_named:,} 组 · 待打标 {n_todo:,} 组 · 不认识 {n_unk:,} 组。"
+                f"　填名字 → 保存，之后左侧「人物」里能按名字或按打标状态筛照片。")
+            st.caption("待打标＝检测到脸但还没判断是谁（每组都要看一眼）；"
+                       "不认识＝明确不是要找的人（路人、店员），打上后不再出现在待办里。")
+
+            # 分组 + 搜索：1200 多组按 24/页要翻 50 页，先分组缩小再翻，
+            # 不然找一个名字要一页页翻，纯浪费。
+            c1, c2 = st.columns([3, 4])
+            with c1:
+                grp = st.segmented_control(
+                    "显示", ["待打标", "已打标", "不认识", "全部"],
+                    default="待打标", key="people_group",
+                    help="默认只显示待打标的组，一页页确认完就清空了；"
+                         "改错了在「已打标 / 不认识」里找回来。")
+            with c2:
+                q = st.text_input("按名字搜索", "", key="people_q",
+                                  placeholder="名字的一部分，例如：王；也可输簇号")
+            grp = grp or "待打标"
+            if grp == "待打标":
+                sel = [c for c in clusters if not c[3]]
+            elif grp == "已打标":
+                sel = [c for c in clusters if c[3] and c[3] != UNKNOWN_PERSON]
+                sel.sort(key=lambda c: (c[3], -c[1]))
+            elif grp == "不认识":
+                sel = [c for c in clusters if c[3] == UNKNOWN_PERSON]
+            else:
+                sel = list(clusters)
+            qs = q.strip()
+            if qs:
+                if qs.isdigit():
+                    sel = [c for c in sel if str(c[0]) == qs]
+                else:
+                    # 只按已填的名字搜；待打标的组本来就没名字，搜不到是正常的
+                    sel = [c for c in sel if qs in (c[3] or "")]
+
+            if not sel:
+                st.info({"待打标": "🎉 这一组都确认完了，没有待打标的簇。",
+                         "已打标": "还没有填过名字的组。",
+                         "不认识": "还没有标记为「不认识」的组。"}.get(
+                             grp, "没有符合条件的人脸簇。"))
 
             per_page = 24
-            n_pages = max(1, (len(clusters) + per_page - 1) // per_page)
+            n_pages = max(1, (len(sel) + per_page - 1) // per_page)
+            pk = f"people_page_{grp}"
+            # 换分组 / 搜索后总页数会缩，旧页码若越界 number_input 会直接报错
+            if int(st.session_state.get(pk, 1)) > n_pages:
+                st.session_state[pk] = n_pages
             pg = 1
             if n_pages > 1:
-                pg = st.number_input(f"页码（共 {n_pages} 页）", 1, n_pages, 1,
-                                     key="people_page")
-            chunk = clusters[(pg - 1) * per_page: pg * per_page]
+                pg = st.number_input(f"页码（共 {n_pages} 页 / {len(sel):,} 组）",
+                                     1, n_pages, 1, key=pk)
+            chunk = sel[(pg - 1) * per_page: pg * per_page]
 
             with st.form("name_faces", clear_on_submit=False):
                 for cid, n, na, nm in chunk:
-                    c1, c2 = st.columns([1, 7])
+                    c1, c2, c3 = st.columns([1, 6, 2])
                     aid, fidx = reps.get(cid, (None, None))
                     crop = (face_crop_path(aid, fidx) if aid is not None else None)
                     if crop and crop.exists():
@@ -1745,19 +1912,40 @@ def main():
                         c1.caption("无图")
                     c2.text_input(
                         f"人 {cid} · {n} 张脸 / {na} 个素材",
-                        value=nm or "", key=f"nm_{cid}",
-                        placeholder="填名字（例如：妈妈 / 老王）")
-                submitted = st.form_submit_button("💾 保存名字", type="primary")
+                        # 已标「不认识」的组不要把它当名字显示在框里，否则用户
+                        # 取消勾选时看不出该清空——框里的「不认识」会被当成真名
+                        value="" if nm == UNKNOWN_PERSON else (nm or ""),
+                        key=f"nm_{cid}",
+                        placeholder="填名字（例如：妈妈 / 老王）；留空＝还没判断")
+                    c3.write("　")
+                    c3.checkbox("⛔ 不认识", value=(nm == UNKNOWN_PERSON),
+                                key=f"unk_{cid}",
+                                help="路人、店员、照片里无关的人。"
+                                     "打上后这组不再进待打标清单，"
+                                     "左侧「人物」里可用「不认识」分组单独筛。")
+                submitted = st.form_submit_button("💾 保存打标", type="primary")
 
             if submitted:
                 # 写库一律走 write_with_retry：描述/检测任务在跑时，WAL 自动
                 # checkpoint 会抢排他锁，那一刻 busy_timeout 不生效，SQLite
                 # 立即返回 BUSY。起名字时撞上就是"点保存没反应"。
-                todo = []
+                todo, dirty = [], []
                 for cid, n, na, nm in chunk:
-                    new = (st.session_state.get(f"nm_{cid}") or "").strip()
-                    if new != (nm or ""):
-                        todo.append((new or None, cid))
+                    raw = (st.session_state.get(f"nm_{cid}") or "").strip()
+                    if st.session_state.get(f"unk_{cid}"):
+                        # 勾了「不认识」就以勾为准：它是个明确的否定判断，
+                        # 不该被框里残留的名字（或误填）盖掉
+                        txt = UNKNOWN_PERSON
+                    else:
+                        txt = _norm_person_name(raw)
+                        # 名字里带 、，/； 会把多选拆成两个名字，静默去掉并告警
+                        if txt and txt != UNKNOWN_PERSON and re.search(r"[、,，/;；]", txt):
+                            clean = re.sub(r"[、,，/;；\s]+", "", txt)
+                            dirty.append(f"人 {cid}『{txt}』→『{clean}』")
+                            txt = clean
+                    new = txt or None
+                    if new != (nm or None):
+                        todo.append((new, cid))
 
                 def _save():
                     con = db_conn()
@@ -1771,28 +1959,35 @@ def main():
                 changed = len(todo)
                 if changed:
                     write_with_retry(_save)
+                if dirty:
+                    st.warning("名字里的分隔符已去掉（会被当成两个人名）："
+                               + "；".join(dirty))
                 if changed:
                     # 名字存在 wal 里，主库 mtime 未必变；手动把缓存版本顶一格，
                     # 否则 rerun 之后侧栏「人物」还是空的，像是没保存成功。
+                    # face_tag_ids 按 ver 缓存，ver 变了自然重算，不用手动清。
                     st.session_state["data_ver"] = data_ver() + 1
-                    st.success(f"已保存 {changed} 个名字。左侧「人物」里可以直接筛了。")
+                    st.success(f"已保存 {changed} 组打标。左侧「人物」里可以直接筛了。")
                     st.rerun()
                 else:
-                    st.info("名字没有变化。")
+                    st.info("打标没有变化。")
 
             # 点人名看这个人的照片
-            named_list = [c for c in clusters if c[3]]
+            named_list = [c for c in clusters if c[3] and c[3] != UNKNOWN_PERSON]
             if named_list:
                 st.markdown("---")
                 pick_person = st.selectbox(
                     "看某个人出现在哪些素材里",
-                    [c[3] for c in named_list], key="who_view")
+                    sorted({c[3] for c in named_list}), key="who_view")
                 if pick_person:
                     st.caption("在下面按这个人筛：把「关键词」留空、点左侧人物多选即可。"
                                "这里直接给出命中数量：")
                     sub = df[df["face_names"].fillna("").str.contains(
                         pick_person, regex=False)]
                     st.metric(f"「{pick_person}」出现的素材数", f"{len(sub):,}")
+                    n_unk_here = len(unknown_ids & set(sub["id"]))
+                    if n_unk_here:
+                        st.caption(f"其中 {n_unk_here:,} 个素材里还有标了「不认识」的脸")
                     render_cards(sub.head(30), 6, f"who_{pick_person}")
 
     # 弹窗已经移进 render_cards（fragment）内部：这里再调一次会导致
