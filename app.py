@@ -1159,6 +1159,34 @@ def edit_dialog(asset_id: int):
         st.rerun()
 
 
+# ---- 筛选控件的 session_state key（统一登记，供「重置全部筛选」一次清空）
+# 每个 key 对应侧栏一个筛选控件；重置时只删这些，不动 sel/gone/data_ver 等
+# 业务状态，也不碰 NAS 上的任何文件。
+FILTER_KEYS = (
+    "f_kinds", "f_sem", "f_topk", "f_kw",
+    "f_who_mode", "f_who",
+    "f_prov", "f_gps",   # f_loc_* 是动态 key，由 _reset_filters 单独清理
+    "f_depth", "f_dir", "f_path",
+    "f_exp", "f_sharp", "f_comp", "f_vert", "f_blowout", "f_side", "f_rated",
+    "f_date", "f_dmin", "f_dmax",
+    "f_sort", "f_desc",
+)
+
+
+def _reset_filters():
+    """把所有筛选控件 key 从会话里删掉，下次渲染回落到各自的 default。
+
+    除了固定 key，还要清掉两类动态 key：
+    - f_loc_*：地点控件 key 带省份指纹，换省会新建，重置时也要一起删
+    - page_*：页码 key 带筛选指纹，不清的话重置后可能停在旧页
+    """
+    for k in FILTER_KEYS:
+        st.session_state.pop(k, None)
+    for k in list(st.session_state):
+        if k.startswith("f_loc_") or k.startswith("page_"):
+            st.session_state.pop(k, None)
+
+
 def main():
     if not DB.exists():
         st.error("索引库不存在，请先运行 stage1_collect.py")
@@ -1183,6 +1211,12 @@ def main():
     st.session_state.setdefault("sel", set())
 
     st.sidebar.title("🎬 素材筛选")
+    # 重置放在所有控件之前：删掉 key 后本轮 rerun，下面的控件会因 key 消失
+    # 而回落到 default（与首次打开一致）。只清筛选，不动素材篮/已删除等状态。
+    if st.sidebar.button("↺ 重置全部筛选", use_container_width=True,
+                         key="reset_filters"):
+        _reset_filters()
+        st.rerun()
 
     # 侧栏的这些统计量（分位数、省份/目录的计数）每次 rerun 都在全库 3.9 万行上
     # 重算一遍，但它们**只依赖全库数据、和筛选条件无关**。拖滑条、翻页、切页签
@@ -1207,17 +1241,21 @@ def main():
     with st.sidebar.expander("内容", expanded=True):
         # 默认全选：以前只选 photo/video，把 6,825 条 live 悄悄排除了。
         kinds = st.multiselect("类型", ["photo", "raw", "live", "video"],
-                               default=["photo", "raw", "live", "video"])
+                               default=["photo", "raw", "live", "video"],
+                               key="f_kinds")
         sem = st.text_input("语义搜索（用中文描述画面）", "",
                             placeholder="例如：海边日落 逆光 沙滩",
                             help="这里走向量比对，搜的是画面内容。"
-                                 "要按人名找照片请用下面的「人物」筛选。")
+                                 "要按人名找照片请用下面的「人物」筛选。",
+                            key="f_sem")
         sem_topk = st.slider("语义搜索取前 N 条", 50, 2000, 300, step=50,
-                             help="先按其他筛选条件过滤，再在结果里取相似度前 N 条。")
+                             help="先按其他筛选条件过滤，再在结果里取相似度前 N 条。",
+                             key="f_topk")
         kw = st.text_input("关键词（文件名/描述/人名）", "",
                            placeholder="例如：2024 或 张伟",
                            help="在文件名、中文描述、OCR 文字、人物名字里做字面匹配。"
-                                "按路径找请用「文件路径 → 路径包含」。")
+                                "按路径找请用「文件路径 → 路径包含」。",
+                           key="f_kw")
 
     # 「人物」独立成块：名字没填之前也显示，否则用户根本不知道有这个筛选
     with st.sidebar.expander("人物", expanded=True):
@@ -1227,13 +1265,15 @@ def main():
         who_mode = st.radio(
             "多个人名的关系", ["全部（AND·同框）", "任一（OR）"],
             horizontal=True, index=0,
-            help="选了多个名字时：全部=必须同时出现（同框）；任一=出现任意一个即可。")
+            help="选了多个名字时：全部=必须同时出现（同框）；任一=出现任意一个即可。",
+            key="f_who_mode")
         who_and = who_mode.startswith("全部")
         if people:
             who = st.multiselect(
                 "按人名筛选", list(people),
                 format_func=lambda p: f"{p}（{people[p]:,}）",
-                help="名字在「👤 人物」页签里填，填完这里就能选。")
+                help="名字在「👤 人物」页签里填，填完这里就能选。",
+                key="f_who")
         else:
             who = []
         if unnamed:
@@ -1247,66 +1287,85 @@ def main():
             provs = (df.loc[has_label, "prov"].value_counts())
             pick_prov = st.multiselect(
                 "省份 / 地区", list(provs.index),
-                format_func=lambda p: f"{p}（{int(provs[p]):,}）")
+                format_func=lambda p: f"{p}（{int(provs[p]):,}）",
+                key="f_prov")
             sub = df[has_label & df["prov"].isin(pick_prov)] if pick_prov else df
             locs = sub.loc[sub["label"].notna(), "label"].value_counts()
+            # 地点 key 带省份指纹：省份一变，旧 key 作废、列表重建、已选地点清空。
+            # 否则 Streamlit 保留旧选中值，和新省份 AND 后必为空集。
             pick_loc = st.multiselect(
                 "地点", list(locs.index),
                 format_func=lambda p: f"{p}（{int(locs[p]):,}）",
-                help="只按城市归并（约 10 公里精度）。先选省再选地点，列表会跟着收窄。")
+                help="只按城市归并（约 10 公里精度）。先选省再选地点；换省会自动清空已选地点。",
+                key=f"f_loc_{hash(tuple(pick_prov))}")
             st.caption(f"共 {len(locs):,} 个地点有照片")
         else:
             pick_prov, pick_loc = [], []
             st.caption("还没有 GPS 数据")
-        no_gps = st.checkbox("只看没有 GPS 的", value=False)
-        has_gps = st.checkbox("只看有 GPS 的", value=False)
+        # 三选单选替代原来的两个独立勾选（同时勾上必为空集）
+        gps_choice = st.radio(
+            "GPS", ["不限", "只看有 GPS", "只看没有 GPS"],
+            horizontal=True, index=0, key="f_gps")
+        has_gps = gps_choice == "只看有 GPS"
+        no_gps = gps_choice == "只看没有 GPS"
 
     with st.sidebar.expander("文件路径", expanded=False):
         depth = st.radio("层级", [1, 2, 3], horizontal=True, index=0,
-                         format_func=lambda d: f"{d} 级")
+                         format_func=lambda d: f"{d} 级", key="f_depth")
         # 目录分组列在 3.9 万行上做字符串拼接 + 计数，每次 rerun 要几十毫秒，
         # 但它只依赖全库和「层级」这一个选项，跟筛选条件无关 → 缓存。
         gcol, counts = dir_grouping(data_ver(), gone_key, depth, df)
         pick_dir = st.multiselect(
             "目录", list(counts.index),
             format_func=lambda d: f"{d}（{int(counts[d]):,}）",
-            help="选择后只显示这些目录下的文件，可多选。")
-        path_like = st.text_input("路径包含", "", placeholder="例如 2024\\06")
+            help="选择后只显示这些目录下的文件，可多选。", key="f_dir")
+        path_like = st.text_input("路径包含", "", placeholder="例如 2024\\06",
+                                  key="f_path")
 
     with st.sidebar.expander("画质门槛", expanded=False):
         # 默认全 0 = 不过滤。以前曝光 40 / 清晰 30 / 短边 720 是隐形门槛，
         # 一进来就悄悄砍掉 1/4 素材；想要高质量时自己拖滑条。
-        min_exp = st.slider("曝光最低分", 0, 100, 0, help=ref("exposure_score"))
-        min_sharp = st.slider("清晰度最低分", 0, 100, 0, help=ref("sharpness_score"))
-        min_comp = st.slider("构图最低分", 0, 100, 0, help=ref("composition_score"))
-        min_vert = st.slider("竖屏友好最低分", 0, 100, 0, help=ref("vertical_score"))
-        no_blowout = st.checkbox("排除大面积过曝（>8% 像素）", value=False)
+        min_exp = st.slider("曝光最低分", 0, 100, 0, help=ref("exposure_score"),
+                            key="f_exp")
+        min_sharp = st.slider("清晰度最低分", 0, 100, 0, help=ref("sharpness_score"),
+                              key="f_sharp")
+        min_comp = st.slider("构图最低分", 0, 100, 0, help=ref("composition_score"),
+                             key="f_comp")
+        min_vert = st.slider("竖屏友好最低分", 0, 100, 0, help=ref("vertical_score"),
+                             key="f_vert")
+        no_blowout = st.checkbox("排除大面积过曝（>8% 像素）", value=False,
+                                 key="f_blowout")
         min_side = st.selectbox("最小短边", [0, 720, 1080, 1440, 2160],
                                 index=0,
-                                format_func=lambda v: "不限" if v == 0 else f"{v}p")
+                                format_func=lambda v: "不限" if v == 0 else f"{v}p",
+                                key="f_side")
         # 未评分素材（如全部 6,825 条 live）默认豁免门槛，否则 fillna(0) 会
         # 把它们误判成 0 分、无论门槛多低都滤掉。勾上才要求必须有评分。
         only_rated = st.checkbox(
             "只看已评分的素材", value=False,
-            help="不勾时：没评分的素材（如 live 实况）不受上面的分数门槛限制。")
+            help="不勾时：没评分的素材（如 live 实况）不受上面的分数门槛限制。",
+            key="f_rated")
 
     with st.sidebar.expander("时间与时长", expanded=False):
         tmin, tmax = df["taken_at"].dropna().min(), df["taken_at"].dropna().max()
         if pd.notna(tmin) and pd.notna(tmax):
             dr = st.date_input("拍摄日期区间",
                                value=(tmin.date(), tmax.date()),
-                               min_value=tmin.date(), max_value=tmax.date())
+                               min_value=tmin.date(), max_value=tmax.date(),
+                               key="f_date")
         else:
             dr = None
-        dmin = st.number_input("最短时长（秒）", 0.0, 7200.0, 0.0, step=1.0)
-        dmax = st.number_input("最长时长（秒）", 0.0, 72000.0, 0.0, step=10.0)
+        dmin = st.number_input("最短时长（秒）", 0.0, 7200.0, 0.0, step=1.0,
+                               key="f_dmin")
+        dmax = st.number_input("最长时长（秒）", 0.0, 72000.0, 0.0, step=10.0,
+                               key="f_dmax")
 
     with st.sidebar.expander("排序", expanded=False):
         sort_by = st.selectbox("排序字段",
                                ["total_score", "exposure_score", "sharpness_score",
                                 "composition_score", "vertical_score", "taken_at", "bytes"],
-                               index=0)
-        desc = st.radio("方向", ["降序", "升序"], horizontal=True) == "降序"
+                               index=0, key="f_sort")
+        desc = st.radio("方向", ["降序", "升序"], horizontal=True, key="f_desc") == "降序"
 
     # 已删除（逻辑删除）：平时收起，点错删了要能改回来
     hid = load_hidden(hidden_ver())
@@ -1372,16 +1431,18 @@ def main():
         # 能把整个目录都命中，和路径筛选功能重复、结果又多又不准。
         mask &= hit
     if who:
-        # face_names 是 GROUP_CONCAT 出来的「张三、李四」；正则用带分隔符的
-        # 边界，避免「张三」误命中「张三丰」。
+        # face_names 自动来源用顿号连接，但手工修改（manual_edit）可能填成
+        # 逗号/空格/斜杠分隔。边界用字符类兼容这几种，同时仍保证「张三」
+        # 不误命中「张三丰」（边界必须是分隔符或字符串首尾）。
         # AND = 每个名字都要命中（逐个 mask &=）；OR = 用 | 拼成一个模式。
+        sep = r"[、,，/;；\s]"
         fn = df["face_names"].fillna("")
         if who_and:
             for w in who:
-                pat = rf"(?:^|、){re.escape(w)}(?:、|$)"
+                pat = rf"(?:^|{sep}){re.escape(w)}(?:{sep}|$)"
                 mask &= fn.str.contains(pat, regex=True, na=False)
         else:
-            pat = "|".join(rf"(?:^|、){re.escape(w)}(?:、|$)" for w in who)
+            pat = "|".join(rf"(?:^|{sep}){re.escape(w)}(?:{sep}|$)" for w in who)
             mask &= fn.str.contains(pat, regex=True, na=False)
     if pick_prov:
         mask &= df["prov"].isin(pick_prov)
@@ -1442,11 +1503,50 @@ def main():
     c3.metric("总体积", f"{f['size_mb'].sum()/1024:.1f} GB")
     c4.metric("涉及地点", f"{f['label'].nunique():,}")
     c5.metric("已选", f"{len(st.session_state['sel']):,}")
+    # 条件摘要：只列「非默认」的筛选条件，结果少时一眼看出是谁在收窄。
+    # 默认值（全选/0/不限/全区间）不算条件，否则每次都一长串反而没用。
+    active = []
+    if set(kinds) != {"photo", "raw", "live", "video"}:
+        active.append("类型=" + ("/".join(kinds) if kinds else "无"))
     if sims is not None:
+        active.append(f"语义『{sem.strip()}』前{sem_topk}")
+    if kw.strip():
+        active.append(f"关键词『{kw.strip()}』")
+    if who:
+        who_join = " AND " if who_and else " OR "
+        active.append("人物=" + who_join.join(who))
+    if pick_prov:
+        active.append("省=" + "/".join(pick_prov))
+    if pick_loc:
+        active.append("地点=" + "/".join(pick_loc))
+    if gps_choice != "不限":
+        active.append(gps_choice)
+    if pick_dir:
+        active.append(f"目录×{len(pick_dir)}")
+    if path_like.strip():
+        active.append(f"路径含『{path_like.strip()}』")
+    for label, val in (("曝光", min_exp), ("清晰", min_sharp),
+                       ("构图", min_comp), ("竖屏", min_vert)):
+        if val > 0:
+            active.append(f"{label}≥{val}")
+    if min_side:
+        active.append(f"短边≥{min_side}")
+    if only_rated:
+        active.append("仅已评分")
+    if no_blowout:
+        active.append("排除过曝")
+    if dmin:
+        active.append(f"时长≥{dmin:g}s")
+    if dmax:
+        active.append(f"时长≤{dmax:g}s")
+    if active:
+        st.caption("**当前条件：** " + " ｜ ".join(active) +
+                   f" → {len(f):,} 条")
+    elif sims is not None:
         st.caption(f"语义搜索：『{sem.strip()}』 · 在筛选结果里取前 {sem_topk} 条 · "
                    f"其中 {(f['label'].notna()).sum():,} 条有 GPS 地点")
     else:
-        st.caption("卡片下方 E=曝光 S=清晰 C=构图 V=竖屏友好 · 勾选后方可在「已选素材」页签批量复制")
+        st.caption("当前条件：无（显示全部）· 卡片下方 E=曝光 S=清晰 C=构图 V=竖屏友好")
 
     # 有人脸数据时才显示「人物」页签，否则摆一个空页签只会让人以为坏了
     has_faces = _has_faces()
