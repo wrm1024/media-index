@@ -134,8 +134,18 @@ def build_xml(start_time: str, with_caption: bool, with_previews: bool) -> str:
 
 
 def schtasks(*args: str) -> tuple[int, str]:
-    r = subprocess.run(["schtasks", *args], capture_output=True, text=True,
-                       encoding="gbk", errors="replace")
+    """调 schtasks，返回 (退出码, 输出)。
+
+    schtasks 本身可能被安全策略/杀软拦下来（本机开发环境里就被拦过），
+    这时抛的是 OSError 而不是非 0 退出码——包一层，免得看到一堆 traceback。
+    """
+    try:
+        r = subprocess.run(["schtasks", *args], capture_output=True, text=True,
+                           encoding="gbk", errors="replace")
+    except OSError as e:
+        return 1, (f"调用 schtasks 失败：{e}\n"
+                   f"如果系统策略禁止了 schtasks，可以打开「任务计划程序」手动导入 "
+                   f"{XML_PATH}")
     return r.returncode, ((r.stdout or "") + (r.stderr or "")).strip()
 
 
@@ -180,7 +190,9 @@ def uninstall() -> int:
 
 def status() -> int:
     rc, out = schtasks("/query", "/tn", TASK, "/fo", "LIST", "/v")
-    if rc != 0:
+    if rc != 0 and "调用 schtasks 失败" in out:
+        print(out)                            # 连命令都调不动，别谎称「任务不存在」
+    elif rc != 0:
         print(f"任务「{TASK}」不存在。装它：\n"
               f"  venv\\Scripts\\python.exe tools\\install_daily_task.py --install")
     else:
