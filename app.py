@@ -1205,20 +1205,30 @@ def main():
                 f" ｜ 前 25% 需 ≥{q75:.0f} 分 ｜ 前 10% 需 ≥{q90:.0f} 分")
 
     with st.sidebar.expander("内容", expanded=True):
+        # 默认全选：以前只选 photo/video，把 6,825 条 live 悄悄排除了。
         kinds = st.multiselect("类型", ["photo", "raw", "live", "video"],
-                               default=["photo", "video"])
+                               default=["photo", "raw", "live", "video"])
         sem = st.text_input("语义搜索（用中文描述画面）", "",
                             placeholder="例如：海边日落 逆光 沙滩",
                             help="这里走向量比对，搜的是画面内容。"
                                  "要按人名找照片请用下面的「人物」筛选。")
-        sem_topk = st.slider("语义搜索取前 N 条", 50, 2000, 300, step=50)
+        sem_topk = st.slider("语义搜索取前 N 条", 50, 2000, 300, step=50,
+                             help="先按其他筛选条件过滤，再在结果里取相似度前 N 条。")
         kw = st.text_input("关键词（文件名/描述/人名）", "",
                            placeholder="例如：2024 或 张伟",
-                           help="在文件名、中文描述、OCR 文字、人物名字里做字面匹配。")
+                           help="在文件名、中文描述、OCR 文字、人物名字里做字面匹配。"
+                                "按路径找请用「文件路径 → 路径包含」。")
 
     # 「人物」独立成块：名字没填之前也显示，否则用户根本不知道有这个筛选
     with st.sidebar.expander("人物", expanded=True):
         people, unnamed = face_people()
+        # 多人匹配方式：默认 AND（同框）。原来固定用正则 | 拼接 = OR（任一），
+        # 用户明确要求改成可选，且默认 AND。
+        who_mode = st.radio(
+            "多个人名的关系", ["全部（AND·同框）", "任一（OR）"],
+            horizontal=True, index=0,
+            help="选了多个名字时：全部=必须同时出现（同框）；任一=出现任意一个即可。")
+        who_and = who_mode.startswith("全部")
         if people:
             who = st.multiselect(
                 "按人名筛选", list(people),
@@ -1264,14 +1274,21 @@ def main():
         path_like = st.text_input("路径包含", "", placeholder="例如 2024\\06")
 
     with st.sidebar.expander("画质门槛", expanded=False):
-        min_exp = st.slider("曝光最低分", 0, 100, 40, help=ref("exposure_score"))
-        min_sharp = st.slider("清晰度最低分", 0, 100, 30, help=ref("sharpness_score"))
+        # 默认全 0 = 不过滤。以前曝光 40 / 清晰 30 / 短边 720 是隐形门槛，
+        # 一进来就悄悄砍掉 1/4 素材；想要高质量时自己拖滑条。
+        min_exp = st.slider("曝光最低分", 0, 100, 0, help=ref("exposure_score"))
+        min_sharp = st.slider("清晰度最低分", 0, 100, 0, help=ref("sharpness_score"))
         min_comp = st.slider("构图最低分", 0, 100, 0, help=ref("composition_score"))
         min_vert = st.slider("竖屏友好最低分", 0, 100, 0, help=ref("vertical_score"))
         no_blowout = st.checkbox("排除大面积过曝（>8% 像素）", value=False)
         min_side = st.selectbox("最小短边", [0, 720, 1080, 1440, 2160],
-                                index=1,
+                                index=0,
                                 format_func=lambda v: "不限" if v == 0 else f"{v}p")
+        # 未评分素材（如全部 6,825 条 live）默认豁免门槛，否则 fillna(0) 会
+        # 把它们误判成 0 分、无论门槛多低都滤掉。勾上才要求必须有评分。
+        only_rated = st.checkbox(
+            "只看已评分的素材", value=False,
+            help="不勾时：没评分的素材（如 live 实况）不受上面的分数门槛限制。")
 
     with st.sidebar.expander("时间与时长", expanded=False):
         tmin, tmax = df["taken_at"].dropna().min(), df["taken_at"].dropna().max()
@@ -1320,8 +1337,10 @@ def main():
                 st.session_state["edit_toast"] = f"已恢复 {n} 个素材"
                 st.rerun()
 
-    # ---- 语义搜索：先算出相似度，稍后和其他条件一起过滤
-    sem_series = None
+    # ---- 语义搜索：先算出全库相似度，但**不在这里截断**。
+    # 以前在这里 nlargest(sem_topk)，再和其他条件 AND，等于"全局前 N 里挑符合条件的"，
+    # 叠加省份/画质后经常剩几条甚至空。现在改成过滤完再截断（见下方 f 的处理）。
+    sims = None
     if sem.strip():
         vids, vmat = load_vectors(DB.stat().st_mtime)
         if vids is None:
@@ -1330,8 +1349,6 @@ def main():
             sims = semantic_scores(sem.strip(), vids, vmat)
             if sims is None:
                 st.sidebar.warning("语义模型未就绪，当前按关键词筛。")
-            else:
-                sem_series = sims.nlargest(sem_topk)
 
     # ---- 过滤
     # 关键点：**累积一个布尔掩码，最后只切一次**。
@@ -1342,8 +1359,6 @@ def main():
     _t_filter = time.perf_counter()
     mask = pd.Series(True, index=df.index)
 
-    if sem_series is not None:
-        mask &= df["id"].isin(sem_series.index)
     if kinds:
         mask &= df["kind"].isin(kinds)
     if kw:
@@ -1353,15 +1368,21 @@ def main():
             if col in df:
                 hit |= df[col].fillna("").str.contains(
                     k, case=False, na=False, regex=False)
-        hit |= df["full_path"].str.contains(k, case=False, na=False, regex=False)
+        # full_path 不再并入关键词：已移交给「路径包含」输入框。否则输个年份
+        # 能把整个目录都命中，和路径筛选功能重复、结果又多又不准。
         mask &= hit
     if who:
-        # 原来是对每行 apply（lambda 里再 split），3.9 万行要一百多毫秒。
-        # face_names 是 GROUP_CONCAT 出来的「张三、李四」，用带分隔符边界的
-        # 正则一次匹配全部人名，既快又不会把「张三」误命中「张三丰」。
+        # face_names 是 GROUP_CONCAT 出来的「张三、李四」；正则用带分隔符的
+        # 边界，避免「张三」误命中「张三丰」。
+        # AND = 每个名字都要命中（逐个 mask &=）；OR = 用 | 拼成一个模式。
         fn = df["face_names"].fillna("")
-        pat = "|".join(rf"(?:^|、){re.escape(w)}(?:、|$)" for w in who)
-        mask &= fn.str.contains(pat, regex=True, na=False)
+        if who_and:
+            for w in who:
+                pat = rf"(?:^|、){re.escape(w)}(?:、|$)"
+                mask &= fn.str.contains(pat, regex=True, na=False)
+        else:
+            pat = "|".join(rf"(?:^|、){re.escape(w)}(?:、|$)" for w in who)
+            mask &= fn.str.contains(pat, regex=True, na=False)
     if pick_prov:
         mask &= df["prov"].isin(pick_prov)
     if pick_loc:
@@ -1375,10 +1396,15 @@ def main():
     if path_like.strip():
         mask &= df["full_path"].str.contains(path_like.strip(), case=False,
                                              na=False, regex=False)
-    mask &= df["exposure_score"].fillna(0) >= min_exp
-    mask &= df["sharpness_score"].fillna(0) >= min_sharp
-    mask &= df["composition_score"].fillna(0) >= min_comp
-    mask &= df["vertical_score"].fillna(0) >= min_vert
+    # 评分门槛：未评分素材默认豁免（fillna(0) 会把 live 等无评分素材当成 0 分
+    # 一律滤掉）。只有勾了「只看已评分」才强制要求有分数。
+    for col, mn in (("exposure_score", min_exp), ("sharpness_score", min_sharp),
+                    ("composition_score", min_comp), ("vertical_score", min_vert)):
+        s = df[col]
+        if only_rated:
+            mask &= s.notna() & (s >= mn)
+        elif mn > 0:
+            mask &= s.isna() | (s >= mn)
     if no_blowout:
         mask &= df["over_ratio"].fillna(0) <= 0.08
     if min_side:
@@ -1393,18 +1419,18 @@ def main():
         mask &= df["duration"].fillna(1e9) <= dmax
 
     f = df[mask]
-    if sem_series is not None:
-        # 只有真的做语义搜索时才需要多一列相似度，才需要一份可写的副本
+    if sims is not None:
+        # 语义搜索：先过滤、再按相似度排序、最后取前 N（不是先截断再过滤）。
         f = f.copy()
-        f["sim"] = f["id"].map(sem_series)
+        f["sim"] = f["id"].map(sims)
+        f = f.sort_values("sim", ascending=False, na_position="last").head(sem_topk)
 
     if PERF_ON:
         _PERF["filter"] = (time.perf_counter() - _t_filter) * 1000
 
     _t_sort = time.perf_counter()
-    if sem_series is not None:
-        f = f.sort_values("sim", ascending=False, na_position="last")
-    else:
+    if sims is None:
+        # 语义分支已经在上面排好序了，这里只处理非语义的情况
         f = f.sort_values(sort_by, ascending=not desc, na_position="last")
     if PERF_ON:
         _PERF["sort"] = (time.perf_counter() - _t_sort) * 1000
@@ -1416,8 +1442,8 @@ def main():
     c3.metric("总体积", f"{f['size_mb'].sum()/1024:.1f} GB")
     c4.metric("涉及地点", f"{f['label'].nunique():,}")
     c5.metric("已选", f"{len(st.session_state['sel']):,}")
-    if sem_series is not None:
-        st.caption(f"语义搜索：『{sem.strip()}』 · 按相似度排序 · "
+    if sims is not None:
+        st.caption(f"语义搜索：『{sem.strip()}』 · 在筛选结果里取前 {sem_topk} 条 · "
                    f"其中 {(f['label'].notna()).sum():,} 条有 GPS 地点")
     else:
         st.caption("卡片下方 E=曝光 S=清晰 C=构图 V=竖屏友好 · 勾选后方可在「已选素材」页签批量复制")
@@ -1440,8 +1466,15 @@ def main():
     if cur_tab == tab_names[0]:
         total_pages = max(1, (len(f) + page_size - 1) // page_size)
         if total_pages > 1:
+            # 页码 key 带筛选指纹：条件一变，旧 key 作废、 widget 重建、页码回 1。
+            # 否则 Streamlit 会保留旧 value，筛选后停在第 8 页看到空白卡片。
+            filt_fp = (tuple(kinds), sem.strip(), sem_topk, kw.strip(),
+                       tuple(who), who_and, tuple(pick_prov), tuple(pick_loc),
+                       has_gps, no_gps, depth, tuple(pick_dir), path_like.strip(),
+                       min_exp, min_sharp, min_comp, min_vert, no_blowout,
+                       only_rated, min_side, dr, dmin, dmax, sort_by, desc)
             page = st.number_input(f"页码（共 {total_pages} 页）", 1, total_pages, 1,
-                                   key="page")
+                                   key=f"page_{hash(filt_fp)}")
         else:
             page = 1
         show = f.iloc[(page - 1) * page_size: page * page_size]
