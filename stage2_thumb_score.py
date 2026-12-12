@@ -80,8 +80,47 @@ def load_image(path: str, max_side: int = SCORE_MAX) -> Image.Image | None:
         return None
 
 
+def probe_is_hdr(path: str) -> bool:
+    """
+    判断视频是不是 HDR（10bit / BT.2020 / HLG 或 PQ）。
+
+    为什么必须单独探测：iPhone（约 iPhone 12 起）默认拍 10bit HLG / 杜比视界，
+    元数据是 BT.2020 + arib-std-b67(或 smpte2084)。这种帧如果直接 scale 成 8bit
+    jpg，等于把 HDR 的高亮数据当普通 SDR 塞进去，画面会泛白发灰、颜色被洗掉。
+    必须先 tone map 到 SDR。老的 8bit bt709 视频（如 iPhone 8）返 False，行为不变。
+
+    判据（满足任一即视为 HDR）：
+      - pix_fmt 是 10bit：yuv420p10le / yuv422p10le / p010le 等
+      - color_primaries=bt2020 或 color_space=bt2020nc
+      - color_transfer=arib-std-b67(HLG) 或 smpte2084(PQ)
+    ffprobe 失败时 return False（保守：宁可按老办法抽，也不误伤 SDR）。
+    """
+    try:
+        r = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0",
+             "-show_entries",
+             "stream=pix_fmt,color_primaries,color_space,color_transfer",
+             "-of", "default=nw=1", path],
+            capture_output=True, text=True, timeout=30)
+    except (subprocess.TimeoutExpired, OSError):
+        return False
+    if r.returncode != 0:
+        return False
+    info = r.stdout.lower()
+    hdr_tokens = ("yuv420p10le", "yuv422p10le", "yuv444p10le", "p010le",
+                  "bt2020", "arib-std-b67", "smpte2084")
+    return any(tok in info for tok in hdr_tokens)
+
+
+# HLG/PQ → SDR 的色调映射链。npl=250 是 HLG 场景的经验值：
+# 实测沙滩/球场两种场景都明显比不映射鲜艳，又不像 npl=400 那样压暗或 mobius 那样过曝。
+# libplacebo 在本机 ffmpeg 会崩（0xC0000005），所以走 zscale + tonemap。
+HDR_TONEMAP = ("zscale=t=linear:npl=250,tonemap=hable,"
+               "zscale=t=bt709:p=bt709:m=bt709:r=tv,format=yuv420p,")
+
+
 def extract_video_frame(path: str, duration: float, pos: float, out: Path,
-                        vcodec: str | None = None) -> bool:
+                        vcodec: str | None = None, is_hdr: bool = False) -> bool:
     """
     抽一帧存成 jpg。软件解码失败时，对 HEVC 退回 NVDEC 硬件解码。
 
@@ -91,9 +130,12 @@ def extract_video_frame(path: str, duration: float, pos: float, out: Path,
     换 -hwaccel / -pix_fmt / -threads / PNG 输出全部无效，说明问题在解码器本身。
     而 -c:v hevc_cuvid 走 NVDEC 是另一套实现，同一个文件 0.6 秒就能出帧。
     8bit HEVC 和 H.264 的软解是正常的，所以先试软解、失败再退硬解，避免无谓改动行为。
+
+    is_hdr=True 时在 scale 前插入色调映射链，把 HDR 转成 SDR，修复发灰。
     """
     t = max(0.0, duration * pos) if duration else 0.5
-    vf = f"scale='min({SCORE_MAX},iw)':-2"
+    # HDR 走硬解（软解本来就崩），滤镜链 = tonemap + scale
+    vf = (HDR_TONEMAP if is_hdr else "") + f"scale='min({SCORE_MAX},iw)':-2"
 
     def run(prefix):
         cmd = ["ffmpeg", "-y", "-v", "error", *prefix,
@@ -105,6 +147,9 @@ def extract_video_frame(path: str, duration: float, pos: float, out: Path,
         except (subprocess.TimeoutExpired, OSError):
             return False
 
+    # HDR 视频直接走硬解：软解对 10bit HEVC 必崩，先试只是白等一次超时。
+    if is_hdr and (vcodec or "").lower() in ("hevc", "h265", "hvc1", "hev1"):
+        return run(["-c:v", "hevc_cuvid"])
     if run([]):
         return True
 
@@ -300,10 +345,13 @@ def process_one(task):
         else:
             fp = FRAMES / f"{aid:08d}"
             fp.mkdir(parents=True, exist_ok=True)
+            # HDR（iPhone 12+ 的 10bit HLG/杜比视界）必须先探测：直接抽帧会把
+            # HDR 的高光当 SDR 存 jpg，画面发灰。探测只一次，多个帧位置共用。
+            is_hdr = probe_is_hdr(path)
             fpath = None
             for k, pos in enumerate(VIDEO_FRAME_POS):
                 o = fp / f"f{k}.jpg"
-                if extract_video_frame(path, dur or 0, pos, o, vcodec):
+                if extract_video_frame(path, dur or 0, pos, o, vcodec, is_hdr):
                     fpath = o
                     break
             if fpath is None:

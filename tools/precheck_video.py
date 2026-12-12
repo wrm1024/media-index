@@ -19,9 +19,10 @@ for aid, path, dur in rows:
     fp = S2.FRAMES / f"precheck_{aid:08d}"
     fp.mkdir(parents=True, exist_ok=True)
     got = None
+    is_hdr = S2.probe_is_hdr(path)   # HDR 视频需 tone mapping，和主流程保持一致
     for k, pos in enumerate(S2.VIDEO_FRAME_POS):
         o = fp / f"f{k}.jpg"
-        if S2.extract_video_frame(path, dur or 0, pos, o):
+        if S2.extract_video_frame(path, dur or 0, pos, o, None, is_hdr):
             got = o
             break
     if got is None:
