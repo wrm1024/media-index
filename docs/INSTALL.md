@@ -124,10 +124,29 @@ venv\Scripts\python.exe test_caption_parse.py      # 解析器单测，不需要
 再确认：
 
 - `ffprobe -version` 有输出
-- `tools\exiftool-13.67_64\exiftool.exe -ver`（或 `exiftool -ver`）有输出
+- `tools\exiftool*\exiftool.exe -ver`（按通配找最新一份）有输出
 - `models/` 下两个目录各有一份 `config.json`（只用语义搜索的话第二个可以没有）
 
-## 6. 常见报错
+## 6. 每天自动更新（Windows 计划任务）
+
+```bat
+venv\Scripts\python.exe tools\install_daily_task.py --install --time 21:30
+```
+
+它注册计划任务 `MediaIndex-Daily`，动作用 `pythonw.exe`（无控制台，**不弹黑窗口**）
+跑 `tools\daily_runner.py`：主链 `update_daily.bat` → 补素材描述 → 补视频预览帧。
+
+- 查状态 / 立刻跑一次 / 拆掉：`--status` / `--run` / `--uninstall`
+- 改时间：重跑 `--install --time HH:MM`（覆盖，不用先删）
+- 日志：`logs\daily_run.log`（整轮汇总）、`logs\daily.log`（主链各阶段）
+- 到点时机器关着 → 开机后自动补跑（`StartWhenAvailable`）
+- 任务用**当前登录用户**身份运行。素材根目录若是 UNC 个人空间（`\\NAS\home\...`，
+  `home` 是会话相关的别名），换成 SYSTEM 身份会没有网络凭据、第一阶段直接判
+  `ROOT UNREACHABLE`。
+
+Linux/macOS 用 cron 同理：`30 21 * * * cd /path/to/media-index && ./venv/bin/python tools/daily_runner.py --with-caption --with-previews`。
+
+## 7. 常见报错
 
 | 现象 | 原因与处理 |
 |---|---|

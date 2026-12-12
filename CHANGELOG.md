@@ -5,6 +5,31 @@
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-12
+
+把「每天手动双击 update_daily.bat」变成计划任务自动跑，且**全程不弹窗口**。
+
+### 新增
+
+- **`tools/daily_runner.py`**：定时入口，被计划任务用 `pythonw.exe` 调起（GUI 子系统，
+  没有控制台），再用 `CREATE_NO_WINDOW` 起 `update_daily.bat`。它负责：
+  命名互斥体互斥（手动双击与定时触发撞车时后到的直接退出，不分头抢库）→
+  跑主链 → 补素材描述 → 补视频 12 帧预览 → 写 `logs\daily_run.log` 和
+  `logs\daily_last.json`。描述/预览是 `update_daily.bat` 不管的两步，不补的话
+  新素材语义搜索搜不到、新视频点开现抽帧。
+- **`tools/install_daily_task.py`**：注册/查看/删除计划任务 `MediaIndex-Daily`。
+  走 XML 而不是命令行参数，因为这几项命令行设不了：`StartWhenAvailable`（到点关机
+  → 开机补跑）、`DisallowStartIfOnBatteries=false`（电池也跑）、`IgnoreNew`（不并发）、
+  `ExecutionTimeLimit=PT3H`（卡死实例会被掐）、`LogonType=InteractiveToken`
+  （必须用登录用户身份，`\\192.168.0.109\home` 别名是会话相关的，SYSTEM 身份没有凭据）。
+
+### 变更
+
+- **`update_daily.bat` 增加汇总退出码**：任何阶段失败都 `set RC=1`，结尾
+  `exit /b %RC%`，日志写 `daily update DONE` 或 `DONE with failures RC=1`。
+  以前它只有 stage1 失败才返回非 0，其余阶段失败对调用方完全不可见——
+  定时任务静默运行，没有可靠退出码就等于没有失败通知。
+
 ## [1.5.1] - 2026-12-12
 
 - **`stage1_collect.py` 按通配查找 exiftool**（`tools/exiftool*/exiftool.exe`，取最新一份），
