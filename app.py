@@ -1678,12 +1678,29 @@ def main():
         _PERF["sort"] = (time.perf_counter() - _t_sort) * 1000
 
     # ---- 概览
-    c1, c2, c3, c4, c5 = st.columns(5)
+    # 「最新素材」看的是**全库**（不受当前筛选影响），用来回答「我的库是不是最新的」。
+    # 值取 EXIF 拍摄时间最大值，delta 是距今多少天：超过一两天标红，提醒跑一次
+    # update_daily.bat（手机新照片还没进库）。
+    c1, c2, c3, c4, c5, c6 = st.columns(6)
     c1.metric("筛选结果", f"{len(f):,}")
     c2.metric("占全库", f"{len(f)/max(1,len(df))*100:.1f}%")
     c3.metric("总体积", f"{f['size_mb'].sum()/1024:.1f} GB")
     c4.metric("涉及地点", f"{f['label'].nunique():,}")
-    c5.metric("已选", f"{len(st.session_state['sel']):,}")
+    _latest = df["taken_at"].max()
+    if pd.isna(_latest):
+        c5.metric("最新素材", "—", help="库里没有任何拍摄时间")
+    else:
+        _days = int((pd.Timestamp.now().normalize()
+                     - _latest.normalize()).days)
+        c5.metric(
+            "最新素材",
+            _latest.strftime("%Y-%m-%d"),
+            delta="今天" if _days <= 0 else f"{_days} 天前",
+            # 今天是正常（灰），超过 1 天标红：说明有新照片还没进库
+            delta_color="off" if _days <= 1 else "inverse",
+            help="全库最新拍摄时间（EXIF）。比今天早很多就是库没更新，"
+                 "跑一次 update_daily.bat 把手机里的新照片索引进来。")
+    c6.metric("已选", f"{len(st.session_state['sel']):,}")
     # 条件摘要：只列「非默认」的筛选条件，结果少时一眼看出是谁在收窄。
     # 默认值（全选/0/不限/全区间）不算条件，否则每次都一长串反而没用。
     active = []
@@ -1863,10 +1880,40 @@ def main():
                     help="默认只显示待打标的组，一页页确认完就清空了；"
                          "改错了在「已打标 / 不认识」里找回来。")
             with c2:
-                q = st.text_input("按名字搜索", "", key="people_q",
-                                  placeholder="名字的一部分，例如：王；也可输簇号")
+                q = st.text_input(
+                    "按名字搜索", "", key="people_q",
+                    placeholder="名字的一部分，例如：王；也可输簇号",
+                    help="搜索会**忽略上面的分组**，在全部簇里找：同一个人常常散在"
+                         "几十上百个簇里（换个发型、侧脸就成新簇），只有全局搜才能"
+                         "一次看全、逐组改名。")
             grp = grp or "待打标"
-            if grp == "待打标":
+            qs = q.strip()
+            if qs:
+                # 搜索时忽略分组。原先是「先按分组筛、再在结果里搜」，默认分组是
+                # 「待打标」，而待打标的组本来就没名字 —— 输什么都是空，看着像没反应。
+                sel = [c for c in clusters
+                       if (str(c[0]) == qs if qs.isdigit()
+                           else qs.casefold() in (c[3] or "").casefold())]
+                # 排序：精确同名 → 名字前缀 → 其他包含，再按脸数倒序。
+                # 输入「王若梦」时，真叫王若梦的 124 组排在最前面，不会被
+                # 「王若梦的朋友」之类的组挤到后面。
+                sel.sort(key=lambda c: (0 if (c[3] or "") == qs else
+                                        1 if (c[3] or "").startswith(qs) else 2,
+                                        c[3] or "～", -c[1]))
+                n_named_hit = sum(1 for c in sel if c[3] and c[3] != UNKNOWN_PERSON)
+                n_unk_hit = sum(1 for c in sel if c[3] == UNKNOWN_PERSON)
+                n_todo_hit = len(sel) - n_named_hit - n_unk_hit
+                exact = [c for c in sel if (c[3] or "") == qs]
+                exact_faces = sum(c[1] for c in exact)
+                extra = (f"　其中精确叫「{qs}」的有 {len(exact):,} 组 / "
+                         f"{exact_faces:,} 张脸" if exact else "")
+                if sel:
+                    st.caption(
+                        f"在全部 {len(clusters):,} 组里搜到 {len(sel):,} 组："
+                        f"已打标 {n_named_hit:,} · 未打标 {n_todo_hit:,} · "
+                        f"不认识 {n_unk_hit:,}（搜索已忽略分组）{extra}。"
+                        f"同名的组都在下面，逐组改名、勾「不认识」即可。")
+            elif grp == "待打标":
                 sel = [c for c in clusters if not c[3]]
             elif grp == "已打标":
                 sel = [c for c in clusters if c[3] and c[3] != UNKNOWN_PERSON]
@@ -1875,23 +1922,21 @@ def main():
                 sel = [c for c in clusters if c[3] == UNKNOWN_PERSON]
             else:
                 sel = list(clusters)
-            qs = q.strip()
-            if qs:
-                if qs.isdigit():
-                    sel = [c for c in sel if str(c[0]) == qs]
-                else:
-                    # 只按已填的名字搜；待打标的组本来就没名字，搜不到是正常的
-                    sel = [c for c in sel if qs in (c[3] or "")]
 
             if not sel:
-                st.info({"待打标": "🎉 这一组都确认完了，没有待打标的簇。",
-                         "已打标": "还没有填过名字的组。",
-                         "不认识": "还没有标记为「不认识」的组。"}.get(
-                             grp, "没有符合条件的人脸簇。"))
+                if qs:
+                    st.info(f"没有名字含「{qs}」的簇，也没有簇号等于 {qs} 的组。"
+                            f"换个片段试试（只填一个字更容易命中）。")
+                else:
+                    st.info({"待打标": "🎉 这一组都确认完了，没有待打标的簇。",
+                             "已打标": "还没有填过名字的组。",
+                             "不认识": "还没有标记为「不认识」的组。"}.get(
+                                 grp, "没有符合条件的人脸簇。"))
 
             per_page = 24
             n_pages = max(1, (len(sel) + per_page - 1) // per_page)
-            pk = f"people_page_{grp}"
+            # 搜索时页码单独记：不搜 24 组/页、搜了 3 组，共用同一个页码键会越界
+            pk = f"people_page_{grp}" + (f"_q{abs(hash(qs)) % 100000}" if qs else "")
             # 换分组 / 搜索后总页数会缩，旧页码若越界 number_input 会直接报错
             if int(st.session_state.get(pk, 1)) > n_pages:
                 st.session_state[pk] = n_pages
@@ -1911,7 +1956,12 @@ def main():
                     else:
                         c1.caption("无图")
                     c2.text_input(
-                        f"人 {cid} · {n} 张脸 / {na} 个素材",
+                        # 搜索时标出这组属于哪个状态：同一个名字散在几十个簇里，
+                        # 一眼能看出哪几组已经是这个名字、哪几组还标着「不认识」
+                        f"人 {cid} · {n} 张脸 / {na} 个素材"
+                        + ("" if not qs else
+                           ("　⛔ 不认识" if nm == UNKNOWN_PERSON else "　✅ 已打标")
+                           if nm else "　❓ 未打标"),
                         # 已标「不认识」的组不要把它当名字显示在框里，否则用户
                         # 取消勾选时看不出该清空——框里的「不认识」会被当成真名
                         value="" if nm == UNKNOWN_PERSON else (nm or ""),

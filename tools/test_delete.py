@@ -48,16 +48,51 @@ def full_path_of(aid: int) -> str:
         c.close()
 
 
+def hidden_rows() -> list[tuple]:
+    c = sqlite3.connect(app.DB, timeout=30)
+    try:
+        c.execute("PRAGMA busy_timeout=30000")
+        app.ensure_hidden_table(c)
+        return c.execute(
+            "SELECT asset_id, name, hidden_at FROM hidden_asset").fetchall()
+    finally:
+        c.close()
+
+
 def clear_hidden(aid=None):
+    """只删指定 id；aid 为 None 时什么都不删。
+
+    **千万别再写成整表 DELETE**：这是用户真实数据。「已删除」是逻辑删除的
+    唯一凭据，测试把它清空 = 用户删过的照片全部重新冒出来，而且列表里也没了。
+    曾经这么干过，靠 tools/recover_hidden.py 从空闲页捞回来 15 条。
+    """
+    if aid is None:
+        return count_rows()
+
     def _do():
         c = sqlite3.connect(app.DB, timeout=30)
         try:
             c.execute("PRAGMA busy_timeout=30000")
             app.ensure_hidden_table(c)
-            if aid is None:
-                c.execute("DELETE FROM hidden_asset")
-            else:
-                c.execute("DELETE FROM hidden_asset WHERE asset_id=?", (aid,))
+            c.execute("DELETE FROM hidden_asset WHERE asset_id=?", (int(aid),))
+            c.commit()
+            return c.execute("SELECT COUNT(*) FROM hidden_asset").fetchone()[0]
+        finally:
+            c.close()
+
+    return app.write_with_retry(_do)
+
+
+def restore_hidden(snapshot: list[tuple]) -> int:
+    """测试结束后把测试前的「已删除」原样恢复（幂等）。"""
+    def _do():
+        c = sqlite3.connect(app.DB, timeout=30)
+        try:
+            c.execute("PRAGMA busy_timeout=30000")
+            app.ensure_hidden_table(c)
+            c.executemany(
+                "INSERT OR REPLACE INTO hidden_asset(asset_id, name, hidden_at) "
+                "VALUES (?,?,?)", snapshot)
             c.commit()
             return c.execute("SELECT COUNT(*) FROM hidden_asset").fetchone()[0]
         finally:
@@ -69,9 +104,11 @@ def clear_hidden(aid=None):
 def main():
     con = sqlite3.connect(app.DB, timeout=30)
     con.execute("PRAGMA busy_timeout=30000")
+    snap = [(r[0], r[1], r[2]) for r in hidden_rows()]   # 用户已有的删除记录
     row = con.execute("""
         SELECT id, name, full_path FROM assets
         WHERE status='ok' AND kind='photo'
+          AND id NOT IN (SELECT asset_id FROM hidden_asset)
         ORDER BY id LIMIT 1""").fetchone()
     con.close()
     if not row:
@@ -79,10 +116,12 @@ def main():
     aid, name, full_path = row
     print(f"测试素材 id={aid}　{name}")
     print(f"           {full_path}")
+    if snap:
+        print(f"　（测试前已有 {len(snap)} 条「已删除」，全程保留，测完原样恢复）")
 
-    clear_hidden()          # 上次跑挂了可能留残留
-    if count_rows() != 0:
-        sys.exit("清不掉 hidden_asset 里的残留，先手动处理再跑测试")
+    n_before = count_rows()
+    if any(r[0] == aid for r in snap):
+        sys.exit(f"id={aid} 已经在「已删除」里，换一条测")
     app.load.clear()
     df0 = app.load(0)
     before = len(df0)
@@ -128,10 +167,21 @@ def main():
         con.execute("PRAGMA busy_timeout=30000")
         hidden = [r[0] for r in con.execute("SELECT asset_id FROM hidden_asset")]
         con.close()
-        if len(hidden) != 1:
-            print(f"  ✗ 应该刚好标记 1 条，实际 {len(hidden)} 条")
+        # 卡片是按评分排序的，点第一张 🗑 删掉的不一定是最小 id ——
+        # 以「新增的那一条」为准，别拿预先挑的 id 硬比。
+        snap_ids = {r[0] for r in snap}
+        new_ids = [i for i in hidden if i not in snap_ids]
+        if len(new_ids) != 1:
+            print(f"  ✗ 点完确认应该新增 1 条已删除，实际新增 {len(new_ids)} 条"
+                  f"（共 {len(hidden)} 条）")
             ok = False
-        aid = hidden[0]
+        else:
+            aid = new_ids[0]
+        if len(hidden) != n_before + 1:
+            print(f"  ✗ 标记完应该 {n_before + 1} 条，实际 {len(hidden)} 条（原有记录被动了？）")
+            ok = False
+        print(f"  {'✓' if len(hidden) == n_before + 1 else '✗'} 已有的 {len(snap)} 条"
+              f"「已删除」没被影响")
 
         app.load.clear()
         df = app.load(0)
@@ -168,8 +218,16 @@ def main():
         print(f"  {'✓' if n == 1 and back else '✗'} 恢复 {n} 条，load() 里又出现了：{back}")
         ok &= n == 1 and back
     finally:
-        left = clear_hidden()
-        print(f"\n  ✓ 已清理测试数据，库里剩余已删除 {left} 条")
+        # 撤掉本次测试新造的所有记录，再把测试开始前的原样写回（幂等）。
+        extra = {r[0] for r in hidden_rows()} - {r[0] for r in snap}
+        for i in extra:
+            clear_hidden(i)
+        left = restore_hidden(snap)
+        same = {tuple(r) for r in snap} <= {tuple(r) for r in hidden_rows()}
+        print(f"\n  {'✓' if same else '✗'} 已还原到测试前状态："
+              f"「已删除」共 {left} 条（测试前 {len(snap)} 条）")
+        if not same:
+            ok = False
 
     print(f"\n{'[通过]' if ok else '[失败]'} 删除链路")
     return 0 if ok else 1

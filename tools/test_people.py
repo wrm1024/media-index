@@ -75,11 +75,14 @@ def cleanup(con, cid: int):
 
 def main():
     con = sqlite3.connect(app.DB, timeout=30)
-    # 用「最大的未打标簇」做测试：人物页默认就停在待打标组，第一页第一个就是它
+    # 用「最大的未打标簇」做测试：人物页默认就停在待打标组，第一页第一个就是它。
+    # 判定必须和 app.face_clusters 一致 —— 那边用 MAX(name) 当整簇的名字，
+    # 所以只要簇里有任何一张脸被标过（含「不认识」），这组就不算未打标。
     row = con.execute("""
         SELECT cluster_id, COUNT(*) n, COUNT(DISTINCT asset_id) na
-        FROM faces WHERE cluster_id > 0 AND (name IS NULL OR name = '')
-        GROUP BY cluster_id ORDER BY n DESC LIMIT 1""").fetchone()
+        FROM faces WHERE cluster_id > 0
+        GROUP BY cluster_id HAVING MAX(name) IS NULL
+        ORDER BY n DESC LIMIT 1""").fetchone()
     if not row:
         sys.exit("没有待打标的簇，这个测试没得测（可能全打完了）")
     cid, n, na = row
@@ -134,6 +137,9 @@ def main():
         assert not at.exception, at.exception
         ck = [c for c in at.checkbox if c.key == f"unk_{cid}"]
         assert ck, f"搜索「{TEST_NAME}」后仍没找到 unk_{cid} 勾选框"
+        unk_before = con.execute(          # 标记之前库里已有多少「不认识」素材
+            "SELECT COUNT(DISTINCT asset_id) FROM faces WHERE name=?",
+            (app.UNKNOWN_PERSON,)).fetchone()[0]
         ck[0].set_value(True)
         save(at)
         n_unk = con.execute("SELECT COUNT(*) FROM faces WHERE cluster_id=? AND name=?",
@@ -149,12 +155,16 @@ def main():
         assert unk_opt, "缺少「不认识」分组选项"
         print(f"  ✓ 不认识已从人名列表移除，分组选项：{unk_opt[0]}")
 
-        # 按分组筛「不认识」：应命中这个簇的 na 个素材
+        # 按分组筛「不认识」：命中数 = 原有的不认识素材 + 这个簇的 na 个
+        # （库里可能早就有别的「不认识」，所以不能直接断言等于 na；
+        #  两个集合还可能重叠——同一张照片里另有一张脸早标过不认识）
         who[0].set_value([app.GROUP_UNKNOWN]).run()
         assert not at.exception, at.exception
         got = cards(at)
-        print(f"  {'✓' if abs(got - na) <= 3 else '✗'} 按「不认识」组筛：{got:,}（期望≈{na}）")
-        assert abs(got - na) <= 3, "按不认识分组筛出来的数量不对"
+        ok_unk = na <= got <= unk_before + na + 3
+        print(f"  {'✓' if ok_unk else '✗'} 按「不认识」组筛：{got:,}"
+              f"（原有 {unk_before:,} + 本簇最多 {na:,}）")
+        assert ok_unk, "按不认识分组筛出来的数量不对"
 
         # 3) 「未打标」组还能筛（把测试簇摘掉后，其余未打标脸照旧在里面）
         who = [m for m in at.multiselect if m.label == WHO_LABEL]
