@@ -5,6 +5,15 @@
 
 ## [Unreleased]
 
+## [1.5.1] - 2026-12-12
+
+- **`stage1_collect.py` 按通配查找 exiftool**（`tools/exiftool*/exiftool.exe`，取最新一份），
+  不再写死 `exiftool-13.67_64`。升级版本或换目录名后，原路径失效会让 stage1 一句
+  「找不到 exiftool」直接退出，而 `update_daily.bat` 只把它记成 `stage1 FAILED` 写进
+  `logs/daily.log` —— 表现就是「素材库莫名其妙不更新了」。
+- 本机已重装 exiftool **13.68**，并把 `IMG_5302~5309` 等 8 个新素材补进库
+  （扫描 → 地点 → 配对 → 缩略图评分 → 向量 → 描述 → 人脸）。
+
 ## [1.5.0] - 2026-12-12
 
 按名字找人不再「输了没反应」，顶部多一个判断素材库新旧的时间，并修掉一个会吞掉

@@ -40,10 +40,19 @@ if not _CFG_PATH.exists():
 CFG = json.loads(_CFG_PATH.read_text(encoding="utf-8"))
 
 # exiftool 三处找：环境变量 EXIFTOOL > 仓库内自带 > PATH。
-# 自带的那份（tools/exiftool-13.67_64/）不在 git 里，见 docs/INSTALL.md。
-_BUNDLED = HERE / "tools" / "exiftool-13.67_64" / "exiftool.exe"
+# 自带的那份不在 git 里，见 docs/INSTALL.md。**按通配找而不是写死版本号**：
+# 升级到 13.68 时写死的 13.67_64 路径直接失效，stage1 一句「找不到 exiftool」
+# 就退出了，而 update_daily 只把它记成 stage1 FAILED，很容易一直没人发现。
+def _bundled_exiftool() -> Path | None:
+    hits = sorted((HERE / "tools").glob("exiftool*/exiftool.exe"),
+                  key=lambda p: p.stat().st_mtime, reverse=True)
+    return hits[0] if hits else None
+
+
+_BUNDLED = _bundled_exiftool()
 EXIFTOOL = Path(os.environ.get("EXIFTOOL") or
-                (_BUNDLED if _BUNDLED.exists() else (shutil.which("exiftool") or _BUNDLED)))
+                (_BUNDLED if _BUNDLED else (shutil.which("exiftool") or
+                                            HERE / "tools" / "exiftool" / "exiftool.exe")))
 FFPROBE = os.environ.get("FFPROBE", "ffprobe")
 
 PHOTO = {e.lower() for e in CFG["photo_ext"]}

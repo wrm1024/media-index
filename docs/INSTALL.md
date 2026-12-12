@@ -82,10 +82,17 @@ export HF_ENDPOINT=https://hf-mirror.com       # bash
 
 **Windows**
 
-1. 从 <https://exiftool.org> 下载 Windows 可执行版（`exiftool-XX.XX_64.zip`）。
-2. 解压到 `tools/exiftool-13.67_64/`，确认 `tools/exiftool-13.67_64/exiftool.exe` 存在。
-   （这个目录已在 `.gitignore` 里。）
+1. 从 <https://exiftool.org> 下载 Windows 可执行版（`exiftool-XX.XX_64.zip`，
+   实际下载链接跳到 SourceForge，国内能直连）。
+2. 解压到 `tools/exiftool-<版本>_64/`，把压缩包里的 `exiftool(-k).exe`
+   **改名成 `exiftool.exe`**（这一步容易漏，不改名等于没装）。
+   `stage1_collect.py` 按 `tools/exiftool*/exiftool.exe` 通配查找、取最新的一份，
+   所以目录名带什么版本号都行（这个目录已在 `.gitignore` 里）。
 3. 或者装在别处，用环境变量指过去：`set EXIFTOOL=D:\tools\exiftool.exe`。
+
+> 找不到 exiftool 时 stage1 会直接退出，而 `update_daily.bat` 只把它记成
+> `stage1 FAILED or ABNORMAL` 写进 `logs/daily.log`，界面那边只是「怎么没新照片」。
+> 怀疑库不更新时，先看 `logs/daily_s1.log` 第一行。
 
 **Linux**
 
