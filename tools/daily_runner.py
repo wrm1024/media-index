@@ -156,6 +156,11 @@ def pending_captions() -> int:
 
 
 # ------------------------------------------------------------------ 执行
+def _tail(raw: bytes, enc: str, n: int = 3) -> list[str]:
+    """取子进程输出的最后 n 行。抽出来单独可测：编码选错就是一堆「瑙嗛」。"""
+    return (raw or b"").decode(enc, errors="replace").strip().splitlines()[-n:]
+
+
 def run_step(name: str, cmd: list[str], log_hint: str = "",
              enc: str = "utf-8") -> tuple[int, float, str]:
     """跑一个阶段，返回 (退出码, 秒数, 备注)。
@@ -179,7 +184,7 @@ def run_step(name: str, cmd: list[str], log_hint: str = "",
     except OSError as e:
         return 127, time.time() - t0, f"启动失败：{e}"
     dt = time.time() - t0
-    tail = out.decode(enc, errors="replace").strip().splitlines()[-3:]
+    tail = _tail(out, enc)
     for ln in tail:
         log(f"    │ {ln}")
     log(f"  {'✓' if rc == 0 else '✗'} {name} 退出码 {rc}，用时 {dt / 60:.1f} 分钟")
