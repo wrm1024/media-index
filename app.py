@@ -323,7 +323,10 @@ def load(sig: int = 0, ver: int = 0, gap: float = 8.0) -> pd.DataFrame:
     """
     st_ = _load_state()
     if st_["df"] is not None:
-        if st_["ver"] == ver and st_["sig"] == sig:
+        # ver 只增不减（data_ver 是会话内的计数器），所以「当前 ver 不比已加载的新」
+        # 就说明手上这份数据不比对方旧。用 <= 而不是 ==，是为了避免开两个标签页时
+        # 两边 ver 不一样、你一轮我一轮地互相触发重读。
+        if st_["sig"] == sig and ver <= (st_["ver"] or 0):
             return st_["df"]
         if st_["ver"] == ver and (time.time() - st_["at"]) < gap:
             return st_["df"]              # 后台在写库，先不追
