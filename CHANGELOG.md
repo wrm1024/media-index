@@ -5,6 +5,33 @@
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-12
+
+视频素材两项：修复 HDR 缩略图发灰，新增 12 帧悬浮预览。（`f312fba` / `1969fe6`）
+
+### 新增
+
+- **视频 12 帧悬浮预览**：视频卡片新增「🎞 预览全片」按钮，点开弹窗显示 4×3 共 12 张抽帧图，
+  按视频时长均匀覆盖全片，每张标时间点。按需抽帧 + 落盘缓存（`previews/`），首次 2–6 秒、之后秒开。
+  照片/raw 不受影响。HDR 视频复用同一套 tone mapping，预览颜色与缩略图一致。
+
+### 修复
+
+- **HDR 视频缩略图发灰**：iPhone 12+ 拍的 10bit HLG/杜比视界视频（本库 2596 个），
+  旧抽帧直接把 HDR 高光当 SDR 存 jpg，导致缩略图和播放器里都泛白发灰。
+  `stage2_thumb_score.py` 新增 `probe_is_hdr()` 探测，命中走 `zscale + tonemap=hable` 转 SDR；
+  SDR 视频行为完全不变。全库视频饱和度中位 0.21→0.25，接近灰占比 25%→14%。
+  已用 `tools/redo_hdr_frames.py` 全量重抽（2569 成功 / 27 坏文件失败）。
+
+### 设计决策
+
+- HDR 探测必须看具体样本的 `pix_fmt`/`color_transfer`/side_data，不能按年份或抽样推断：
+  曾因抽样全是 2019 年 iPhone 8（8bit SDR）误判「无 HDR」。
+- 10bit HEVC 软解在本机必崩（`Error processing packet in decoder`），直接走 `hevc_cuvid` 硬解；
+  `libplacebo` 滤镜在本机崩溃（0xC0000005），禁用，改用 zscale+tonemap。
+- 预览帧按需生成而非全量预生成：2596 个 HDR 视频全量预生成耗时过长，
+  按需生成只覆盖用户真正看过的视频，落盘后永久缓存。
+
 ## [1.1.0] - 2026-12-12
 
 筛选逻辑整体整改，解决「结果不是我想要的」。共 11 项，分两批提交（`08974cd` / `84feed0`）。
@@ -73,6 +100,7 @@
   侧栏统计必须按数据版本缓存。这三处是界面卡顿的主要来源。
 - 计划任务的动作指向 `.bat` 会每 5 分钟弹一次黑窗口，应改用 `pythonw.exe`。
 
-[Unreleased]: ../compare/v1.1.0...HEAD
+[Unreleased]: ../compare/v1.2.0...HEAD
+[1.2.0]: ../compare/v1.1.0...v1.2.0
 [1.1.0]: ../compare/v1.0.0...v1.1.0
 [1.0.0]: ../releases/tag/v1.0.0
