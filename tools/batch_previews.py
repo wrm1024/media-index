@@ -113,6 +113,8 @@ def main() -> int:
                 fail += 1
                 item = futs[fut]
                 failures.append({"id": aid, "reason": info, "path": item[1]})
+                # 即时打一条：5% 的失败率必须能当场看到原因，等跑完才出清单太晚
+                log(f"  [FAIL] id={aid} {info} {item[1]}")
             if n % 20 == 0 or n == len(todo):
                 el = time.time() - t_start
                 eta = el / n * (len(todo) - n)

@@ -59,16 +59,32 @@ def _run(cmd: list[str], timeout: int) -> bool:
 def _render(pp: str, dur: float, is_hdr: bool, vcodec: str,
             tmp: Path, timeout: int) -> bool:
     """把 12 帧渲染到 tmp 目录。"""
-    dec = ["-c:v", "hevc_cuvid"] if (vcodec or "").lower() in HEVC else []
+    # 只有 HDR（10bit）才走 NVDEC：8bit 的 yuvj420p HEVC 用 cuvid 解不出帧，
+    # 实测「软解正常、加 -c:v hevc_cuvid 就 0 帧」，所以判断条件必须带 is_hdr。
+    dec = ["-c:v", "hevc_cuvid"] if is_hdr and (vcodec or "").lower() in HEVC else []
 
-    if dur <= SHORT_SEC:
-        # 一次解码：fps 滤镜均匀取 12 帧（首帧约在 dur/24 处）
+    # 极短视频（<1 秒，库里 35 个，多为 Live 伴生或误拍）：整条只有个位数帧，
+    # 任何 seek 都取不到 12 个时刻。抽首帧后复制 12 份，界面照样是 4×3 网格。
+    if dur < 1.0:
+        first = tmp / "f01.jpg"
+        ok = _run(["ffmpeg", "-y", "-v", "error", *dec, "-ss", "0", "-i", pp,
+                   "-frames:v", "1", "-vf", video_filter(FRAME_W, is_hdr),
+                   str(first)], timeout)
+        if not ok or not first.exists():
+            return False
+        for j in range(2, N_FRAMES + 1):
+            shutil.copyfile(first, tmp / f"f{j:02d}.jpg")
+        return True
+
+    # 12~20 秒：一条命令 fps 均匀取 12 帧（每帧都能落到不同时刻）
+    if N_FRAMES <= dur <= SHORT_SEC:
         vf = video_filter(FRAME_W, is_hdr, extra=f"fps={N_FRAMES / max(dur, 1.0):.5f}")
         return _run(["ffmpeg", "-y", "-v", "error", *dec, "-i", pp,
                      "-vf", vf, "-frames:v", str(N_FRAMES),
                      str(tmp / "f%02d.jpg")], timeout)
 
-    # 逐帧 seek：取每段中点，均匀覆盖全片且不越界
+    # 1~12 秒或 >20 秒：逐帧 seek（短片多个时刻会落到同一帧，重复是有意的；
+    # 长片靠它省掉整段解码，35 秒 4K 从 16.3 秒降到 8.3 秒）
     vf = video_filter(FRAME_W, is_hdr)
     for i in range(1, N_FRAMES + 1):
         t = dur * (i - 0.5) / N_FRAMES
@@ -98,7 +114,11 @@ def ensure_preview(asset_id: int, path: str, duration: float,
         return None
     if is_hdr is None:
         is_hdr = probe_is_hdr(pp)
-    dur = max(float(duration or 0), 1.0)
+    # 不能把极短视频的时长夹到 1.0：夹了之后 dur<1 的静态帧分支永远走不到，
+    # 0.07 秒的视频会被当成 1 秒去做 12 次 seek，全部落空 → 0 帧（踩过）
+    dur = float(duration or 0)
+    if dur <= 0:
+        dur = 0.5   # 时长未知：按 0.5 秒处理，走静态帧分支
 
     dst = preview_dir(asset_id)
     tmp = dst.parent / f"_tmp_{asset_id:08d}_{int(time.time() * 1000)}"
