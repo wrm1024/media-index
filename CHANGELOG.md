@@ -36,8 +36,9 @@ iPhone 的 MOV 里是 h264 / avc1，浏览器能解。卡住的是两处元数�
   `/raw/` 保留，只作「下原片」用途
 - `health` 增加 `video` 与 `ffmpeg` 字段；ffmpeg 探测顺序为 `MEDIA_FFMPEG`
   环境变量 → PATH → 项目内 → `D:\Software\ffmpeg*\bin`（目录名带日期，不写死）
-- `test_img_server.py` 17 → 22 项（新增 ftyp 判定、Range 206、416、二次缓存、
-  等待页）；`test_big_link.py` 断言同步改为「视频/Live 走 /v/，任何播放链接
+- `test_img_server.py` 15 → 22 项（新增 ftyp 判定、`Accept-Ranges: bytes`、
+  Range 206、越界 416、二次缓存、health 报 ffmpeg、大文件等待页）；
+  `test_big_link.py` 断言同步改为「视频/Live 走 /v/，任何播放链接
   不许指向 /raw/」
 
 ## [1.9.0] - 2026-12-13
