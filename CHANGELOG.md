@@ -5,6 +5,34 @@
 
 ## [Unreleased]
 
+## [1.8.2] - 2026-12-13
+
+Live Photo 的 `.MOV` 卡片不再显示「无缩略图」灰块，点开也不会 500。
+
+用户指着 `\\192.168.0.109\home\Photos\MobileBackup\iPhone\2026\12\IMG_5291.MOV`
+问「这种没有缩略图的是什么情况」。不是文件坏了、也不是扫描漏了 —— 是
+`stage2_thumb_score.py` 的 SQL 写死 `a.kind != 'live'`，把 Live Photo 的
+MOV 整类排除在「缩略图 + 画质评分 + pHash」这个循环之外（三者是同一个循环
+出的，为了不污染评分，把缩略图一起带走了）。全库 6,825 个 live：**0 个有
+缩略图、0 个有评分、0 个有 pHash**；而 4,534 个 video 全都有。
+
+修法不是补跑抽帧。实测每个 2–3 秒的 MOV 要 3 秒（ffmpeg 启动 + 走 SMB 读
+3MB），6,825 个单线程 6 小时；而 Live 的 MOV 本来就是那张照片前后各 1.5 秒，
+画面和配对照片是同一帧。新增 `live_pair()`（按 `data_ver` 缓存，6825 条
+`{live_id: photo_id}`，命中 0.5ms），`render_cards` 里 `thumb_path()` 返回
+None 且 `kind=='live'` 时借配对照片的 webp。全库 6,825 个 live 配对照片
+**100%** 都有 webp，零缺口、零 IO 等待。
+
+顺带修一个还没被触发的 bug：`app.py` 原先只有 `kind == "video"` 才走
+`/raw/`，live 会走 `/i/`。实测 `/i/34473` → 500
+（`UnidentifiedImageError: cannot identify image file ...IMG_5291.MOV`），
+`/raw/34473` → 200 `video/quicktime`。现在灰块没有链接所以碰不到，一旦补了
+缩略图就必然 500 —— 已改成 `kind in ("video", "live")`。
+
+新增 `tools/test_live_thumb.py`（10 项：映射覆盖/抽样一致/配对图存在/只筛
+live 无灰块/link 全走 /raw/）。`test_big_link.py` 的「图片走 /i/、视频走
+/raw/」断言同步放宽到 live。
+
 ## [1.8.1] - 2026-12-13
 
 新增 `tools/hide_by_region.py`：按 GPS 省份批量逻辑删除。

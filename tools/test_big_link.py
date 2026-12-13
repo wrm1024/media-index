@@ -79,10 +79,12 @@ def main() -> int:
 
     if ids:
         kinds = kinds_of([i for i, _ in ids])
+        # 视频与 Live Photo 的 .MOV 都必须走 /raw/：/i/ 是给 PIL 的，
+        # mov/mp4 进去只会 500（2026-12-13 实测 IMG_5291.MOV）。
         wrong = [(i, route, kinds.get(i)) for i, route in ids
-                 if (route == "i" and kinds.get(i) == "video")
-                 or (route == "raw" and kinds.get(i) != "video")]
-        check(not wrong, "图片走 /i/、视频走 /raw/", f"错配 {wrong[:3]}")
+                 if (route == "i" and kinds.get(i) in ("video", "live"))
+                 or (route == "raw" and kinds.get(i) not in ("video", "live"))]
+        check(not wrong, "图片走 /i/、视频/Live 走 /raw/", f"错配 {wrong[:3]}")
 
     # 侧栏提示
     notes = " ".join(c.value for c in at.caption) + " ".join(

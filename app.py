@@ -492,6 +492,41 @@ def thumb_path(asset_id: int):
     return p if p.exists() else None
 
 
+@st.cache_data(ttl=1800, show_spinner=False)
+def live_pair(ver: int = 0) -> dict:
+    """Live Photo 的 MOV → 配对照片 id（group_id 形如 `lp_<照片id>`）。
+
+    为什么需要这张表：`stage2_thumb_score.py` 的 SQL 写死了 `a.kind != 'live'`，
+    于是 6,825 个 Live 的 .MOV 既没缩略图、也没画质分（三者是同一个循环出的，
+    为了不污染评分就整类跳过了）。界面却照样把每条 live 当独立卡片渲染，
+    `thumb_path()` 返回 None → 灰块「无缩略图」。
+
+    不抽帧补图的原因：实测每个 2–3 秒的 MOV 要 3 秒（ffmpeg 启动 + 走 SMB 读
+    3MB），6,825 个单线程 6 小时；而 Live 的 MOV 本来就是那张照片前后各 1.5 秒，
+    画面和配对照片是同一帧。直接借配对照片的 webp，零等待、零 IO。
+    """
+    con = db_conn()
+    try:
+        rows = con.execute(
+            "SELECT id, group_id FROM assets "
+            "WHERE kind='live' AND group_id IS NOT NULL "
+            "AND substr(group_id, 1, 3) = 'lp_'").fetchall()
+    except sqlite3.OperationalError:
+        return {}
+    finally:
+        con.close()
+
+    out = {}
+    for aid, gid in rows:
+        try:
+            pid = int(str(gid)[3:])
+        except (TypeError, ValueError):
+            continue                      # group_id 不是 lp_<数字>：老数据，当没有
+        if pid != int(aid):
+            out[int(aid)] = pid
+    return out
+
+
 # ---------------------------------------------------------------- 大图服务
 # 点卡片图要看大图时，**不要在页面里全屏**：st.image 的全屏是一个覆盖整页的
 # 遮罩层，盖住之后筛选、翻页全看不见，关掉还要等一次重绘。改成让浏览器
@@ -882,11 +917,15 @@ def render_cards(sub: pd.DataFrame, ncol: int, key_prefix: str):
     recs = sub.to_dict("records")
     # 点卡片图 → 浏览器新标签页看大图（不盖住界面、不触发 rerun）。
     # 服务没起来就把 link 留空，退回原来的页内全屏——宁可贵一点也不能给个 404 的链接。
-    # 视频单独走 /raw/：对视频来说「点开看大的」意思是看整段片子，
-    # 而 /i/ 是给 PIL 解码的，mp4 进去只会 500。
+    # 视频（含 Live Photo 的 .MOV）走 /raw/：对它们来说「点开看大的」意思是看整段
+    # 片子，而 /i/ 是给 PIL 解码的，mp4/mov 进去只会 500。
     _base = img_base() if img_alive() else ""
     _big = f"{_base}/i/" if _base else ""
     _raw = f"{_base}/raw/" if _base else ""
+    # Live Photo 的 .MOV 自己没有缩略图（stage2 整类跳过），借配对照片的图。
+    # 6825 条 dict，按 data_ver 缓存，查一次是 O(1)。这件事与大图服务无关，
+    # 服务没起来也照样要显示（否则又是灰块）。
+    _lp = live_pair(data_ver())
     _t_img = 0.0
     _n_img = 0
     _kb_img = 0
@@ -897,10 +936,14 @@ def render_cards(sub: pd.DataFrame, ncol: int, key_prefix: str):
             with c:
                 aid0 = int(r["id"])
                 tp = thumb_path(aid0)
+                if tp is None and r.get("kind") == "live":
+                    pid = _lp.get(aid0)
+                    if pid:
+                        tp = thumb_path(pid)
                 if tp:
                     _t1 = time.perf_counter()
                     if _big:
-                        _link = (f"{_raw}{aid0}" if r.get("kind") == "video"
+                        _link = (f"{_raw}{aid0}" if r.get("kind") in ("video", "live")
                                  else f"{_big}{aid0}")
                     else:
                         _link = None
