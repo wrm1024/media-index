@@ -31,7 +31,7 @@
 - `_open_dialog` 的互斥标记从 3 个变 4 个（新增 `detail_id`），四个弹窗互斥
 - 每张卡片矮 36px、少一个 widget，同屏能多放约 20% 的卡片
 
-测试：新增 `tools/test_card_row.py`（15 项）锁「五项数量、帧只给 mov、旧标签消失、
+测试：新增 `tools/test_card_row.py`（22 项）锁「五项数量、帧只给 mov、旧标签消失、
 详情弹窗有内容、CSS 每条都带作用域前缀、布局常量还在」；`test_delete` /
 `test_dialogs` / `ui_check` 跟着改成新标签与新入口（`ui_check` 顺手修了两处早已
 失效的断言：`st.tabs` 已换成 `segmented_control`、人物块文案已改）。
