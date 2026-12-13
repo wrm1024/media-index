@@ -108,6 +108,8 @@ def main():
     row = con.execute("""
         SELECT id, name, full_path FROM assets
         WHERE status='ok' AND kind='photo'
+          AND group_id IS NULL          -- v1.9.0：挑一张不属于 Live 组的，
+                                        -- 否则删除会连带 .MOV，数量断言对不上
           AND id NOT IN (SELECT asset_id FROM hidden_asset)
         ORDER BY id LIMIT 1""").fetchone()
     con.close()
@@ -168,19 +170,24 @@ def main():
         hidden = [r[0] for r in con.execute("SELECT asset_id FROM hidden_asset")]
         con.close()
         # 卡片是按评分排序的，点第一张 🗑 删掉的不一定是最小 id ——
-        # 以「新增的那一条」为准，别拿预先挑的 id 硬比。
+        # 以「新增的那几条」为准，别拿预先挑的 id 硬比。
+        # v1.9.0 起一张卡片可能代表一组：Live Photo = 照片 + .MOV，删一次
+        # 会写两条（见 app.hide_asset），所以按「组」验，不写死 1。
         snap_ids = {r[0] for r in snap}
         new_ids = [i for i in hidden if i not in snap_ids]
-        if len(new_ids) != 1:
-            print(f"  ✗ 点完确认应该新增 1 条已删除，实际新增 {len(new_ids)} 条"
-                  f"（共 {len(hidden)} 条）")
+        aid = new_ids[0] if new_ids else None
+        n_new = len(new_ids)
+        if not new_ids:
+            print("  ✗ 点完确认没有新增已删除记录")
             ok = False
-        else:
-            aid = new_ids[0]
-        if len(hidden) != n_before + 1:
-            print(f"  ✗ 标记完应该 {n_before + 1} 条，实际 {len(hidden)} 条（原有记录被动了？）")
+            return 1
+        print(f"  ✓ 新增 {n_new} 条已删除"
+              + ("（Live 照片，连同实况片段）" if n_new > 1 else ""))
+        if len(hidden) != n_before + n_new:
+            print(f"  ✗ 标记完应该 {n_before + n_new} 条，实际 {len(hidden)} 条"
+                  f"（原有记录被动了？）")
             ok = False
-        print(f"  {'✓' if len(hidden) == n_before + 1 else '✗'} 已有的 {len(snap)} 条"
+        print(f"  {'✓' if len(hidden) == n_before + n_new else '✗'} 已有的 {len(snap)} 条"
               f"「已删除」没被影响")
 
         app.load.clear()
@@ -195,7 +202,8 @@ def main():
         print(f"  {'✓' if src.exists() else '✗'} 原文件还在 NAS 上：{src}")
         ok &= src.exists()
 
-        # 4) 素材篮里也不该留着它（弹窗里顺手清掉的）
+        # 4) 素材篮里也不该留着它（弹窗里顺手清掉的）。
+        #    篮子装的是 df 的 id，被折叠的 .MOV 本来就不在里面，所以数量只减 1。
         sel_now = at.session_state["sel"]
         still = aid in set(int(i) for i in sel_now)
         print("\n【素材篮】")
@@ -215,8 +223,9 @@ def main():
         app.load.clear()
         df2 = app.load(0)
         back = aid in set(df2["id"])
-        print(f"  {'✓' if n == 1 and back else '✗'} 恢复 {n} 条，load() 里又出现了：{back}")
-        ok &= n == 1 and back
+        print(f"  {'✓' if n == n_new and back else '✗'} "
+              f"恢复 {n} 条（这一组共 {n_new} 条），load() 里又出现了：{back}")
+        ok &= n == n_new and back
     finally:
         # 撤掉本次测试新造的所有记录，再把测试开始前的原样写回（幂等）。
         extra = {r[0] for r in hidden_rows()} - {r[0] for r in snap}

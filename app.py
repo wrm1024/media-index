@@ -296,6 +296,15 @@ def db_sig() -> int:
         return _db_sig_counts()
 
 
+# _load_df 输出结构的版本号。**改了 _load_df 的列就把这个数 +1**。
+#
+# 为什么需要它：_load_state 是 cache_resource，进程不重启就一直留着旧的那份 df。
+# 改了代码之后浏览器刷新只会重跑脚本，走的还是 (sig, ver) 都没变的分支，于是
+# 拿到的是**改之前结构的 df**——新增的列不存在、折叠没生效，看起来「跟没改一样」。
+# v1.9.0 加 live_* 四列时踩的就是这个（线上 8501 一直跑着旧进程）。
+LOAD_SCHEMA = 2
+
+
 @st.cache_resource(show_spinner=False)
 def _load_state() -> dict:
     """进程内共享的「当前已加载数据」状态（跨会话、跨 rerun 都只一份）。
@@ -303,7 +312,7 @@ def _load_state() -> dict:
     脚本每次 rerun 都会重新执行一遍，模块级变量会被清掉，所以这份状态必须
     挂在 cache_resource 上。它同时充当缓存本身：df 就是这个 dict 里的一项。
     """
-    return {"sig": None, "ver": None, "df": None, "at": 0.0}
+    return {"sig": None, "ver": None, "df": None, "at": 0.0, "schema": 0}
 
 
 def load(sig: int = 0, ver: int = 0, gap: float = 8.0) -> pd.DataFrame:
@@ -324,7 +333,7 @@ def load(sig: int = 0, ver: int = 0, gap: float = 8.0) -> pd.DataFrame:
     「取子集/排序/新建列到副本」，不写回（gone 过滤、f = f.copy() 加 sim 都先复制）。
     """
     st_ = _load_state()
-    if st_["df"] is not None:
+    if st_["df"] is not None and st_.get("schema") == LOAD_SCHEMA:
         # ver 只增不减（data_ver 是会话内的计数器），所以「当前 ver 不比已加载的新」
         # 就说明手上这份数据不比对方旧。用 <= 而不是 ==，是为了避免开两个标签页时
         # 两边 ver 不一样、你一轮我一轮地互相触发重读。
@@ -333,7 +342,7 @@ def load(sig: int = 0, ver: int = 0, gap: float = 8.0) -> pd.DataFrame:
         if st_["ver"] == ver and (time.time() - st_["at"]) < gap:
             return st_["df"]              # 后台在写库，先不追
     df = _load_df()
-    st_.update(df=df, sig=sig, ver=ver, at=time.time())
+    st_.update(df=df, sig=sig, ver=ver, at=time.time(), schema=LOAD_SCHEMA)
     return df
 
 
@@ -343,7 +352,7 @@ def _load_clear() -> None:
     以前 load 是 st.cache_data，测试里用 load.clear() 强制重读；换成
     cache_resource + 自己的状态之后没有 .clear() 了，这里补一个同名的。
     """
-    _load_state().update(sig=None, ver=None, df=None, at=0.0)
+    _load_state().update(sig=None, ver=None, df=None, at=0.0, schema=-1)
 
 
 load.clear = _load_clear          # noqa: 兼容旧调用（tools/test_*.py）
@@ -478,7 +487,64 @@ def _load_df() -> pd.DataFrame:
     # 这两笔加起来是 load() 里仅次于 SQL 的开销，挪走之后冷启动快了一半。
     if PERF_ON:
         _PERF["load_sql"] = (time.perf_counter() - _t_sql) * 1000
+
+    _t_fold = time.perf_counter()
+    df = fold_live(df)
+    if PERF_ON:
+        _PERF["load_fold"] = (time.perf_counter() - _t_fold) * 1000
     return df
+
+
+def fold_live(df: pd.DataFrame) -> pd.DataFrame:
+    """Live Photo 的 .MOV 不再单独出卡片，要领并进配对照片行。
+
+    Live Photo 在索引里是两条资产：照片（HEIC/JPG）和它前后各 1.5 秒的 .MOV，
+    两条共用 `group_id = lp_<照片id>`（stage1b_pair.py 写的）。以前两条各出一张
+    卡片，图还长得一样，等于同一张照片在列表里出现两次。
+
+    折叠规则（照片行才是权威，MOV 是冗余行）：
+
+      · 配对照片可见  → 丢掉 MOV 行，照片行记 live_n / live_sec / live_mb
+      · 配对照片不可见（已删 / 不在库）→ **保留** MOV 行，卡片标「原片已删」
+        理由：宁可多一张灰块，也不能让文件在界面上彻底消失——它还在 NAS 上。
+
+    为什么敢丢 MOV 行（2026-12-13 全库核查）：
+      · faces / captions / scores 挂在 live 行上的数量都是 0，没有派生数据可丢
+      · 「照片无 GPS 而 MOV 有」0 条，「MOV 有而照片无」也是 0 条，地点不丢
+      · 照片的 taken_at 是本地时间、MOV 存的是 UTC（全 6,825 组差 8 小时），
+        照片的 GPS 是全精度、MOV 只有 4 位小数（35 组因此跨了 geo 网格）。
+        折叠之后按照片算，这两个既有瑕疵顺手没了。
+    """
+    if df.empty or not (df["kind"] == "live").any():
+        df["live_n"] = 0
+        df["live_id"] = 0
+        df["live_sec"] = 0.0
+        df["live_mb"] = 0.0
+        return df
+
+    g = df["group_id"].fillna("").astype(str)
+    is_lp = (df["kind"] == "live") & g.str.startswith("lp_")
+    pid = pd.to_numeric(g.str.slice(3), errors="coerce")   # 非 lp_ 的解析成 NaN
+    vis_photo = set(df.loc[df["kind"] == "photo", "id"])
+
+    mov = df.loc[is_lp, ["id", "bytes", "duration"]].copy()
+    mov["owner"] = pid[is_lp].where(pid[is_lp].isin(vis_photo))
+
+    agg = (mov.dropna(subset=["owner"]).groupby("owner").agg(
+        live_n=("id", "size"),
+        live_id=("id", "min"),          # 一个组通常只有 1 段；多段时取第一个供点播
+        live_sec=("duration", "sum"),
+        live_mb=("bytes", lambda b: b.sum() / 1024 / 1024),
+    ))
+    df = df.merge(agg, left_on="id", right_index=True, how="left")
+    df["live_n"] = df["live_n"].fillna(0).astype("int64")
+    df["live_id"] = df["live_id"].fillna(0).astype("int64")
+    df["live_sec"] = df["live_sec"].fillna(0.0)
+    df["live_mb"] = df["live_mb"].fillna(0.0)
+
+    drop = pd.Series(False, index=df.index)
+    drop.loc[mov.index] = mov["owner"].notna().to_numpy()
+    return df[~drop].reset_index(drop=True)
 
 
 def thumb_path(asset_id: int):
@@ -795,6 +861,18 @@ def detail_block(r: dict):
     if r["kind"] == "video":
         lines.append(f"**时长**　{fmt_duration(r['duration'])}")
 
+    # Live Photo：视频片段已折叠进这张照片（见 fold_live），详情里要说清楚，
+    # 否则用户看到卡片上的 ▶ LIVE 也不知道片段在哪、多大。
+    _ln = int(r.get("live_n") or 0)
+    if _ln:
+        lines.append(f"**实况片段**　▶ LIVE {_ln} 段，共 "
+                     f"{fmt_duration(float(r.get('live_sec') or 0))}"
+                     f"（{fmt_size(float(r.get('live_mb') or 0))}，"
+                     f"点卡片图在新标签页可播放）")
+    elif r["kind"] == "live":
+        lines.append("**实况片段**　▶ LIVE（配对的照片已删除，"
+                     "这段视频仍在 NAS 上）")
+
     lines.append(f"**文件大小**　{fmt_size(r['size_mb'])}")
 
     cam = " ".join(str(x) for x in (r["camera_make"], r["camera_model"])
@@ -922,10 +1000,9 @@ def render_cards(sub: pd.DataFrame, ncol: int, key_prefix: str):
     _base = img_base() if img_alive() else ""
     _big = f"{_base}/i/" if _base else ""
     _raw = f"{_base}/raw/" if _base else ""
-    # Live Photo 的 .MOV 自己没有缩略图（stage2 整类跳过），借配对照片的图。
-    # 6825 条 dict，按 data_ver 缓存，查一次是 O(1)。这件事与大图服务无关，
-    # 服务没起来也照样要显示（否则又是灰块）。
-    _lp = live_pair(data_ver())
+    # Live Photo 的 .MOV 已被折叠掉（见 fold_live），df 里只剩 4 个「照片已删」
+    # 的孤儿 MOV 还会走到这条回退路径。做成惰性：常态一次都不查库。
+    _lp = None
     _t_img = 0.0
     _n_img = 0
     _kb_img = 0
@@ -937,6 +1014,8 @@ def render_cards(sub: pd.DataFrame, ncol: int, key_prefix: str):
                 aid0 = int(r["id"])
                 tp = thumb_path(aid0)
                 if tp is None and r.get("kind") == "live":
+                    if _lp is None:
+                        _lp = live_pair(data_ver())
                     pid = _lp.get(aid0)
                     if pid:
                         tp = thumb_path(pid)
@@ -957,6 +1036,36 @@ def render_cards(sub: pd.DataFrame, ncol: int, key_prefix: str):
                         "display:flex;align-items:center;justify-content:center;"
                         "color:#888;font-size:12px'>无缩略图</div>",
                         unsafe_allow_html=True)
+                # Live Photo 的角标。折叠之后一张照片只出一张卡片，而它的画面
+                # 和普通照片完全一样（Live 的 MOV 就是这张照片前后各 1.5 秒），
+                # 不打标就分不出哪张能播那 2–3 秒视频。橙色块，别改成灰色
+                # 或纯文字——卡片只有 200px 宽，弱化的标记在这个尺寸上等于没有。
+                # 徽章本身就是 /raw/ 的链接：点图看照片大图（/i/），点徽章播视频，
+                # 两个动作分开，不会互相抢。用 <a> 而不是 st.link_button 是为了
+                # 不多占一行高度、也不触发一次 rerun。
+                _ln = int(r.get("live_n") or 0)
+                _badge_css = ("display:inline-block;font-size:11px;font-weight:600;"
+                              "padding:1px 6px;border-radius:4px;margin:2px 0 2px;"
+                              "letter-spacing:.3px")
+                if _ln:
+                    _lid = int(r.get("live_id") or 0)
+                    _txt = f"▶ LIVE {fmt_duration(float(r.get('live_sec') or 0))}"
+                    if _raw and _lid:
+                        st.markdown(
+                            f"<a href='{_raw}{_lid}' target='_blank' "
+                            f"title='点这里在新标签页播放这段实况视频' "
+                            f"style='{_badge_css};background:#ff6a00;color:#fff;"
+                            f"text-decoration:none'>{_txt}</a>",
+                            unsafe_allow_html=True)
+                    else:
+                        st.markdown(
+                            f"<div style='{_badge_css};background:#ff6a00;"
+                            f"color:#fff'>{_txt}</div>", unsafe_allow_html=True)
+                elif r.get("kind") == "live":
+                    # 孤儿：配对照片已被删除，但 MOV 还在 NAS 上，不能让它消失
+                    st.markdown(
+                        f"<div style='{_badge_css};background:#b3b3b3;color:#fff'>"
+                        "▶ LIVE · 原片已删</div>", unsafe_allow_html=True)
                 # 视频才有「预览全片」：点开弹窗看 12 张覆盖全片的抽帧图。
                 # 图片（照片/raw/Live 的照片部分）保持原样，不显示这个按钮。
                 if r.get("kind") == "video":
@@ -1025,23 +1134,50 @@ def render_cards(sub: pd.DataFrame, ncol: int, key_prefix: str):
         video_preview_dialog(int(st.session_state["preview_id"]))
 
 
-def copy_files(df_sel: pd.DataFrame, dest: Path, on_progress=None):
+def live_extras(ids) -> dict:
+    """{照片 id: [(片段路径, 片段名)]}，给复制用。
+
+    折叠之后一张卡片代表「一组」（Live Photo = 照片 + 前后各 1.5 秒的 .MOV），
+    只拷照片会得到「半张 Live」。按 group_id 找同组里除自己以外的文件。
+    """
+    ids = [int(i) for i in ids]
+    if not ids:
+        return {}
+    con = db_conn()
+    try:
+        out = {}
+        for cs in range(0, len(ids), 500):
+            part = ids[cs:cs + 500]
+            ph = ", ".join("?" * len(part))
+            for pid, fp, nm in con.execute(
+                    "SELECT a.id, b.full_path, b.name "
+                    "FROM assets a JOIN assets b ON b.group_id = a.group_id "
+                    f"WHERE a.id IN ({ph}) AND a.group_id IS NOT NULL "
+                    "AND b.id <> a.id", part):
+                out.setdefault(int(pid), []).append((fp, nm))
+        return out
+    finally:
+        con.close()
+
+
+def copy_files(df_sel: pd.DataFrame, dest: Path, on_progress=None,
+               extras: dict | None = None):
     """把选中的素材复制到本机目录，返回 (成功, 跳过, 失败) 三个列表。
 
     源文件只读，不做任何改动。重名时加 _1/_2 后缀，不覆盖已有文件
     （宁可留垃圾，也不能覆盖用户已有的东西）。
     和 Streamlit 分开是为了能单独测——界面里点按钮没法写断言。
+
+    `extras` 是 live_extras() 的结果：Live Photo 的配对片段跟着照片一起走。
     """
     dest.mkdir(parents=True, exist_ok=True)
     ok, skipped, failed = [], [], []
-    n = max(1, len(df_sel))
-    for i, (_, r) in enumerate(df_sel.iterrows(), 1):
-        src = Path(r["full_path"])
-        if on_progress:
-            on_progress(i / n, f"[{i}/{n}] {r['name']}")
+    extras = extras or {}
+
+    def place(src: Path):
         if not src.exists():
             failed.append((str(src), "源文件不存在"))
-            continue
+            return
         target = dest / src.name
         stem, suf = target.stem, target.suffix
         k = 1
@@ -1049,23 +1185,30 @@ def copy_files(df_sel: pd.DataFrame, dest: Path, on_progress=None):
             # 已经复制过同一份（大小一致）就直接跳过，重复点按钮不会堆一堆副本
             if target.stat().st_size == src.stat().st_size:
                 skipped.append(str(src))
-                target = None
-                break
+                return
             target = dest / f"{stem}_{k}{suf}"
             k += 1
-        if target is None:
-            continue
         try:
             shutil.copy2(src, target)
             ok.append(str(target))
         except Exception as e:                       # noqa: BLE001
             failed.append((str(src), str(e)[:120]))
+
+    flat = df_sel.to_dict("records")
+    n = max(1, len(flat))
+    for i, r in enumerate(flat, 1):
+        if on_progress:
+            on_progress(i / n, f"[{i}/{n}] {r['name']}")
+        place(Path(r["full_path"]))
+        for fp, _nm in extras.get(int(r["id"]), []):
+            place(Path(fp))
     return ok, skipped, failed
 
 
 def copy_to_dest(df_sel: pd.DataFrame, dest: Path, write_csv: bool):
     bar = st.progress(0.0, text="准备复制……")
-    ok, skipped, failed = copy_files(df_sel, dest, bar.progress)
+    extras = live_extras(df_sel["id"].tolist())
+    ok, skipped, failed = copy_files(df_sel, dest, bar.progress, extras)
     bar.empty()
 
     csv_path = None
@@ -1090,6 +1233,9 @@ def export_cols(df: pd.DataFrame) -> pd.DataFrame:
         "pix_fmt": "像素格式",
         "res": "分辨率",
         "duration": "时长秒",
+        "live_n": "实况片段数",
+        "live_sec": "实况时长秒",
+        "live_mb": "实况大小MB",
         "taken_at": "拍摄时间",
         "size_mb": "大小MB",
         "exposure_score": "曝光分",
@@ -1112,7 +1258,7 @@ def export_cols(df: pd.DataFrame) -> pd.DataFrame:
     if "视频编码" in out.columns:
         out["视频编码"] = out["视频编码"].fillna("").astype(str).str.upper()
     # 原始值是 2.53333333333333 这种，导到 Excel 里一列全是小数尾巴，看着难受
-    for c in ("时长秒", "大小MB", "纬度", "经度"):
+    for c in ("时长秒", "大小MB", "纬度", "经度", "实况时长秒", "实况大小MB"):
         if c in out.columns:
             out[c] = pd.to_numeric(out[c], errors="coerce").round(2)
     return out
@@ -1230,31 +1376,43 @@ def hidden_ids() -> set[int]:
 
 
 def hide_asset(asset_id: int):
-    """标记为已删除。只写这张表，不动索引记录、不动文件。"""
-    con = db_conn()
-    try:
-        row = con.execute("SELECT name FROM assets WHERE id=?", (asset_id,)).fetchone()
-    finally:
-        con.close()
-    name = row[0] if row else None
+    """标记为已删除。只写 hidden_asset，不动索引记录、不动文件。
 
+    Live Photo 连同配对的 .MOV 一起删。折叠之后一张卡片代表「一组」，
+    只删照片会在列表里留下一个没人配对得上的孤儿片段（库里已有 38 个这种
+    历史遗留）。返回实际写入的 [(id, name)]，让提示能说清删了几个文件。
+    """
     def _do():
         con = db_conn()
         try:
             ensure_hidden_table(con)
-            con.execute("INSERT OR REPLACE INTO hidden_asset(asset_id, name, hidden_at) "
-                        "VALUES (?,?,?)",
-                        (asset_id, name,
-                         datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
+            row = con.execute("SELECT group_id FROM assets WHERE id=?",
+                              (asset_id,)).fetchone()
+            gid = row[0] if row else None
+            if gid:
+                rows = con.execute("SELECT id, name FROM assets WHERE group_id=?",
+                                   (gid,)).fetchall()
+            else:
+                rows = con.execute("SELECT id, name FROM assets WHERE id=?",
+                                   (asset_id,)).fetchall()
+            now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            out = []
+            for aid, nm in rows:
+                con.execute(
+                    "INSERT OR REPLACE INTO hidden_asset(asset_id, name, hidden_at) "
+                    "VALUES (?,?,?)", (int(aid), nm, now))
+                out.append((int(aid), nm))
             con.commit()
+            return out
         finally:
             con.close()
 
-    write_with_retry(_do)
-    return name
+    return write_with_retry(_do) or []
 
 
 def unhide_assets(ids) -> int:
+    """恢复。同样按组展开：恢复一张 Live 照片时把它的 .MOV 一起撤出隐藏，
+    否则照片回来了、片段还藏着，卡片上的 ▶ LIVE 会凭空消失。"""
     ids = [int(i) for i in ids]
     if not ids:
         return 0
@@ -1263,9 +1421,20 @@ def unhide_assets(ids) -> int:
         con = db_conn()
         try:
             ensure_hidden_table(con)
-            n = 0
+            all_ids = set(ids)
             for chunk_start in range(0, len(ids), 500):
                 part = ids[chunk_start:chunk_start + 500]
+                gids = [r[0] for r in con.execute(
+                    "SELECT DISTINCT group_id FROM assets WHERE id IN "
+                    f"({', '.join('?' * len(part))}) AND group_id IS NOT NULL", part)]
+                if gids:
+                    all_ids |= {int(r[0]) for r in con.execute(
+                        "SELECT id FROM assets WHERE group_id IN "
+                        f"({', '.join('?' * len(gids))})", gids)}
+            final = sorted(all_ids)
+            n = 0
+            for chunk_start in range(0, len(final), 500):
+                part = final[chunk_start:chunk_start + 500]
                 n += con.execute(
                     "DELETE FROM hidden_asset WHERE asset_id IN "
                     f"({', '.join('?' * len(part))})", part).rowcount
@@ -1473,17 +1642,22 @@ def delete_dialog(asset_id: int):
     """
     con = db_conn()
     try:
-        row = con.execute("SELECT name, full_path FROM assets WHERE id=?",
-                          (asset_id,)).fetchone()
+        row = con.execute(
+            "SELECT a.name, a.full_path, a.group_id, "
+            "  (SELECT count(*) FROM assets b WHERE b.group_id = a.group_id) "
+            "FROM assets a WHERE a.id=?", (asset_id,)).fetchone()
     finally:
         con.close()
     if not row:
         st.error("这条素材不在库里了")
         return
-    name, full_path = row
+    name, full_path, gid, n_group = row
 
     st.markdown(f"**{name}**")
     st.caption(full_path)
+    if gid and (n_group or 0) > 1:
+        st.info(f"这是 Live Photo：会连同配对的 {n_group - 1} 个视频片段一起删除，"
+                "否则列表里会留下一个配不上照片的孤儿片段。", icon="▶")
     st.warning("删除后这条素材不会再出现在任何检索结果里。", icon="🗑")
     st.caption("只是逻辑删除：NAS 上的原文件和索引记录都不动，"
                "之后可以在左侧「🗑 已删除」里选回来。")
@@ -1491,15 +1665,18 @@ def delete_dialog(asset_id: int):
     c1, c2 = st.columns(2)
     if c1.button("确认删除", type="primary", use_container_width=True,
                  key=f"delok_{asset_id}"):
-        hide_asset(asset_id)
-        st.session_state["sel"].discard(asset_id)
+        names = hide_asset(asset_id)
+        for aid, _ in names:
+            st.session_state["sel"].discard(aid)
         # 只顶「已删除」列表的缓存，不动 data_ver：
         # 动了就要重读 3.9 万行（约 1 秒），点确认到卡片消失得等一秒多。
         # 大表的缓存留着，用 gone 这个内存集合把这一条剔掉即可。
         st.session_state["hidden_ver"] = hidden_ver() + 1
-        st.session_state.setdefault("gone", set()).add(asset_id)
+        st.session_state.setdefault("gone", set()).update(aid for aid, _ in names)
         st.session_state.pop("del_id", None)
-        st.session_state["edit_toast"] = f"已删除：{name}"
+        extra = len(names) - 1
+        st.session_state["edit_toast"] = (
+            f"已删除：{name}" + (f"（连同 {extra} 个实况片段）" if extra > 0 else ""))
         st.rerun()
     if c2.button("取消", use_container_width=True, key=f"delno_{asset_id}"):
         st.session_state.pop("del_id", None)
@@ -1661,9 +1838,13 @@ def main():
 
     with st.sidebar.expander("内容", expanded=True):
         # 默认全选：以前只选 photo/video，把 6,825 条 live 悄悄排除了。
-        kinds = st.multiselect("类型", ["photo", "raw", "live", "video"],
-                               default=["photo", "raw", "live", "video"],
-                               key="f_kinds")
+        # 现在 live 已折叠进照片（见 fold_live），这里的语义变成「带实况的照片」。
+        kinds = st.multiselect(
+            "类型", ["photo", "raw", "live", "video"],
+            default=["photo", "raw", "live", "video"], key="f_kinds",
+            help="live = Live Photo（实况照片）。它的视频片段不单独出卡片，"
+                 "已经并进配对的那张照片里，卡片上标橙色的 ▶ LIVE；"
+                 "勾 live 就是「只看带实况片段的照片」。")
         sem = st.text_input("语义搜索（用中文描述画面）", "",
                             placeholder="例如：海边日落 逆光 沙滩",
                             help="这里走向量比对，搜的是画面内容。"
@@ -1789,7 +1970,9 @@ def main():
         # 把它们误判成 0 分、无论门槛多低都滤掉。勾上才要求必须有评分。
         only_rated = st.checkbox(
             "只看已评分的素材", value=False,
-            help="不勾时：没评分的素材（如 live 实况）不受上面的分数门槛限制。",
+            help="不勾时：没有评分的素材（刚进库、还没跑完 stage2 评分的）"
+                 "不受上面的分数门槛限制。Live Photo 的照片本身有评分，"
+                 "折叠掉的视频片段不参与评分。",
             key="f_rated")
 
     with st.sidebar.expander("时间与时长", expanded=False):
@@ -1832,14 +2015,20 @@ def main():
                 st.session_state["hidden_ver"] = hidden_ver() + 1
                 st.session_state.setdefault("gone", set()).difference_update(
                     int(i) for i in pick_hid)
-                st.session_state["edit_toast"] = f"已恢复 {n} 个素材"
+                _ex = n - len(pick_hid)
+                st.session_state["edit_toast"] = (
+                    f"已恢复 {len(pick_hid)} 个素材"
+                    + (f"（连同 {_ex} 个实况片段）" if _ex > 0 else ""))
                 st.rerun()
             if b2.button("全部恢复", use_container_width=True,
                          key="unhide_all"):
                 n = unhide_assets(list(hlabels))
                 st.session_state["hidden_ver"] = hidden_ver() + 1
                 st.session_state["gone"] = set()
-                st.session_state["edit_toast"] = f"已恢复 {n} 个素材"
+                st.session_state["edit_toast"] = (
+                    f"已恢复 {len(hlabels)} 个素材"
+                    + (f"（连同 {n - len(hlabels)} 个实况片段）"
+                       if n > len(hlabels) else ""))
                 st.rerun()
 
     # 大图服务的状态。不显示的话，用户只会看到「点图怎么盖住界面了」，
@@ -1874,7 +2063,12 @@ def main():
     mask = pd.Series(True, index=df.index)
 
     if kinds:
-        mask &= df["kind"].isin(kinds)
+        _mk = df["kind"].isin(kinds)
+        if "live" in kinds:
+            # 折叠之后 df 里几乎没有 kind='live' 了（只有 4 个孤儿）。
+            # 「live」这个选项的含义改成「含实况片段的照片」，否则永远是空结果。
+            _mk |= df["live_n"] > 0
+        mask &= _mk
     if kw:
         k = kw.strip()
         hit = df["name"].str.contains(k, case=False, na=False, regex=False)
@@ -1967,9 +2161,17 @@ def main():
     # 值取 EXIF 拍摄时间最大值，delta 是距今多少天：超过一两天标红，提醒跑一次
     # update_daily.bat（手机新照片还没进库）。
     c1, c2, c3, c4, c5, c6 = st.columns(6)
-    c1.metric("筛选结果", f"{len(f):,}")
+    c1.metric("筛选结果", f"{len(f):,}",
+              help="一张 Live Photo 只算一条（视频片段已并进照片，不单独计数）。")
     c2.metric("占全库", f"{len(f)/max(1,len(df))*100:.1f}%")
-    c3.metric("总体积", f"{f['size_mb'].sum()/1024:.1f} GB")
+    # 体积要把折叠掉的实况片段一起算上，否则筛选里含 Live 时，用户会发现
+    # 「勾了 60 张怎么才 200MB」——片段是真的占 NAS 空间，只是不出卡片。
+    _mb_own = float(f["size_mb"].sum())
+    _mb_live = float(f["live_mb"].sum()) if "live_mb" in f else 0.0
+    c3.metric("总体积", f"{(_mb_own + _mb_live)/1024:.1f} GB",
+              help=(f"照片/视频 {_mb_own/1024:.1f} GB"
+                    + (f" ＋ 实况片段 {_mb_live/1024:.1f} GB" if _mb_live else "")
+                    + "。实况片段已折叠进照片、不单独出卡片，但文件仍在 NAS 上。"))
     c4.metric("涉及地点", f"{f['label'].nunique():,}")
     _latest = df["taken_at"].max()
     if pd.isna(_latest):
@@ -2120,7 +2322,12 @@ def main():
             dfs = df[df["id"].isin(sel)].copy()
             dfs["_order"] = dfs["id"].map({v: i for i, v in enumerate(sorted(sel))})
             dfs = dfs.sort_values("_order")
-            st.markdown(f"**已选 {len(dfs):,} 个 · 合计 {dfs['size_mb'].sum():,.1f} MB**")
+            _mb = float(dfs["size_mb"].sum()) + (
+                float(dfs["live_mb"].sum()) if "live_mb" in dfs else 0.0)
+            _n_live = int((dfs["live_n"] > 0).sum()) if "live_n" in dfs else 0
+            st.markdown(f"**已选 {len(dfs):,} 个 · 合计 {_mb:,.1f} MB**"
+                        + (f"　其中 {_n_live} 个是 Live Photo，"
+                           f"复制时会连同视频片段一起带走" if _n_live else ""))
             st.dataframe(export_cols(dfs), width="stretch", height=280)
 
             cc1, cc2 = st.columns([2, 1])
@@ -2137,7 +2344,8 @@ def main():
                     except Exception as e:          # noqa: BLE001
                         st.error(f"复制失败：{e}")
                     else:
-                        st.success(f"完成：复制 {len(ok)} 个，跳过已存在 {len(skipped)} 个，"
+                        st.success(f"完成：复制 {len(ok)} 个文件（含实况片段），"
+                                   f"跳过已存在 {len(skipped)} 个，"
                                    f"失败 {len(failed)} 个 → `{dest}`")
                         if csvp:
                             st.caption(f"详情清单：`{csvp.name}`")
