@@ -20,7 +20,9 @@ import hashlib
 import os
 import re
 import shutil
+import socket
 import sqlite3
+import sys
 import time
 from contextlib import contextmanager
 from datetime import date, datetime
@@ -490,6 +492,70 @@ def thumb_path(asset_id: int):
     return p if p.exists() else None
 
 
+# ---------------------------------------------------------------- 大图服务
+# 点卡片图要看大图时，**不要在页面里全屏**：st.image 的全屏是一个覆盖整页的
+# 遮罩层，盖住之后筛选、翻页全看不见，关掉还要等一次重绘。改成让浏览器
+# 自己开新标签页——那是纯前端行为，不经过 Streamlit 的 rerun。
+#
+# 但 NAS 原图在映射盘上，浏览器访问不到；HEIC 占全库 39%，浏览器也解不了。
+# 所以由 tools/img_server.py 在本进程里起一个后台线程，把 /i/<id> 现转成
+# 浏览器能看的 JPEG（长边 4096，带原图 ICC），再从 st.image(link=...) 指过去。
+IMG_PORT = int(os.environ.get("MEDIA_IMG_PORT", "8502"))
+
+try:
+    sys.path.insert(0, str(HERE / "tools"))
+    import img_server as _img_srv            # noqa: E402
+except Exception as _e:                      # noqa: BLE001
+    _img_srv = None
+    print(f"[警告] 大图服务模块加载失败，点图只能页面内全屏：{_e}")
+
+
+@st.cache_resource(show_spinner=False)
+def _ensure_img_server(port: int = IMG_PORT):
+    """整个进程只起一个大图服务线程。
+
+    为什么用 cache_resource：每次点击都会重跑 app.py，普通函数会起出几十个
+    server（第二个开始抢不到端口，日志刷一片 OSError）。
+    """
+    if _img_srv is None:
+        return None
+    return _img_srv.serve_in_thread(port)
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def img_alive(port: int = IMG_PORT) -> bool:
+    """大图服务在不在。用 socket 探测而不是看 _ensure 的返回值：端口被别的
+    实例占着时 serve_in_thread 会返回 None，但服务其实是活的。"""
+    s = socket.socket()
+    s.settimeout(0.3)
+    try:
+        return s.connect_ex(("127.0.0.1", port)) == 0
+    except Exception:                        # noqa: BLE001
+        return False
+    finally:
+        s.close()
+
+
+def img_base() -> str:
+    """浏览器访问大图该用哪个地址：跟当前页面同一个 host，端口换成 IMG_PORT。
+
+    不能写死 127.0.0.1：从另一台机器走 Tailscale 打开界面时，127.0.0.1
+    在那台机器上是它自己，链接必然打不开。
+    """
+    host = ""
+    try:
+        host = (st.context.headers.get("Host") or "").strip()
+    except Exception:                        # noqa: BLE001  AppTest 下没有 headers
+        host = ""
+    if host.startswith("["):                 # IPv6 字面量：[::1]:8501
+        host = host.split("]")[0] + "]"
+    elif ":" in host:
+        host = host.split(":")[0]
+    if not host:
+        host = os.environ.get("MEDIA_UI_HOST", "127.0.0.1")
+    return f"http://{host}:{IMG_PORT}"
+
+
 @st.cache_data(ttl=120, show_spinner=False)
 def face_clusters(ver: int = 0):
     """读人脸聚类结果：每个簇多少人、叫什么名、用哪张脸当代表。
@@ -814,6 +880,13 @@ def render_cards(sub: pd.DataFrame, ncol: int, key_prefix: str):
 
     # 一次 to_dict 顶 900 次 Series 索引访问。60 张卡片实测 0.2 秒 → 0.002 秒。
     recs = sub.to_dict("records")
+    # 点卡片图 → 浏览器新标签页看大图（不盖住界面、不触发 rerun）。
+    # 服务没起来就把 link 留空，退回原来的页内全屏——宁可贵一点也不能给个 404 的链接。
+    # 视频单独走 /raw/：对视频来说「点开看大的」意思是看整段片子，
+    # 而 /i/ 是给 PIL 解码的，mp4 进去只会 500。
+    _base = img_base() if img_alive() else ""
+    _big = f"{_base}/i/" if _base else ""
+    _raw = f"{_base}/raw/" if _base else ""
     _t_img = 0.0
     _n_img = 0
     _kb_img = 0
@@ -826,7 +899,12 @@ def render_cards(sub: pd.DataFrame, ncol: int, key_prefix: str):
                 tp = thumb_path(aid0)
                 if tp:
                     _t1 = time.perf_counter()
-                    st.image(str(tp), width="stretch")
+                    if _big:
+                        _link = (f"{_raw}{aid0}" if r.get("kind") == "video"
+                                 else f"{_big}{aid0}")
+                    else:
+                        _link = None
+                    st.image(str(tp), width="stretch", link=_link)
                     _t_img += time.perf_counter() - _t1
                     _n_img += 1
                     _kb_img += tp.stat().st_size // 1024
@@ -1485,6 +1563,10 @@ def main():
     if not DB.exists():
         st.error("索引库不存在，请先运行 stage1_collect.py")
         return
+    # 大图服务：起在本进程的后台线程里（cache_resource 保证只起一次）。
+    # 放在最前面，卡片区（fragment，点 ✏️/🗑 时单独重绘，不走 main）才一定能拿到 link。
+    with perf("img_srv", warn_ms=200):
+        _ensure_img_server()
     # 注意这条计时的含义：load 有 @st.cache_data，缓存命中时函数体**不执行**，
     # 但 st.cache_data 命中后还要把结果反序列化一份新的 DataFrame（3.9 万行 × 43 列），
     # 这笔拷贝是每个 rerun 的固定成本。所以这里量的是"拿数据"的真实代价，
@@ -1716,6 +1798,15 @@ def main():
                 st.session_state["gone"] = set()
                 st.session_state["edit_toast"] = f"已恢复 {n} 个素材"
                 st.rerun()
+
+    # 大图服务的状态。不显示的话，用户只会看到「点图怎么盖住界面了」，
+    # 完全不知道是后台那个 8502 端口没起来。
+    if img_alive():
+        st.sidebar.caption("🖼 点卡片图 → 新标签页看大图"
+                           "（首次约 1 秒转码，之后走缓存）")
+    else:
+        st.sidebar.warning("大图服务没启动，点图只能页面内全屏。"
+                           "重启界面（run_ui.bat）可恢复。")
 
     # ---- 语义搜索：先算出全库相似度，但**不在这里截断**。
     # 以前在这里 nlargest(sem_topk)，再和其他条件 AND，等于"全局前 N 里挑符合条件的"，
