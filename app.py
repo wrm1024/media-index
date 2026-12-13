@@ -1123,38 +1123,46 @@ def render_cards(sub: pd.DataFrame, ncol: int, key_prefix: str):
                 else:
                     st.caption(str(r["name"])[:26])
 
-                # 一行五项：选 / 改 / 删 / 帧 / 详。
+                # 一行五项：选 / 帧 / 删 / 改 / 详。
                 #
                 # 为什么全是单字：卡片 200px（窄窗口 150px），五个控件按默认尺寸
                 # 要 250px，必然换行。配合 CARD_CSS 压缩后约 132px，两种宽度都
                 # 放得下。双字（修改/删除/预览/详情）要 188px，200px 刚好卡满、
                 # 150px 会被裁掉，所以不用。
                 # gap=2：默认 1rem，四道间隙就吃掉 64px。
-                # 每列都写满（没有内容时留空列）是为了让整片网格的按钮对齐。
+                #
+                # 「帧」排在第二位（2026-12-13 用户指定）：照片没有这一格，
+                # **直接少一列**而不是留空列。留空列的话照片卡片中间会缺一格，
+                # 看起来像少画了一个按钮；少一列则是四格连续排开，没有空洞。
+                # 代价是照片卡片和实况卡片之间，删/改/详 的横向位置差一格
+                # （约 8px），单看每张卡片都是齐的，肉眼几乎看不出来。
                 aid = int(r["id"])
-                c1, c2, c3, c4, c5 = st.columns(
-                    [1.3, 0.6, 0.6, 0.6, 0.6], gap=2)
-                with c1:
+                _has_frame = _is_mov(r)
+                row_cols = st.columns(
+                    [1.4, 0.6, 0.6, 0.6, 0.6] if _has_frame
+                    else [1.4, 0.6, 0.6, 0.6], gap=2)
+                _it = iter(row_cols)
+                with next(_it):
                     st.checkbox("选", key=f"{key_prefix}c_{aid}",
                                 value=aid in sel, on_change=toggle, args=(aid,),
                                 help="选入素材篮（左侧「导出 / 复制」用这一批）")
-                with c2:
-                    if st.button("改", key=f"{key_prefix}m_{aid}",
-                                 help="修改详情：地名、经纬度、人物、中文描述"):
-                        _open_dialog("edit_id", aid)
-                with c3:
-                    if st.button("删", key=f"{key_prefix}d_{aid}",
-                                 help="删除这个素材（逻辑删除，之后可在左侧「已删除」恢复）"):
-                        _open_dialog("del_id", aid)
-                with c4:
+                if _has_frame:
                     # 只有 .mov 给「帧」：12 张覆盖全片的抽帧图。mp4/avi 点卡片图
                     # 就能直接播、播放器能拖进度，不需要抽帧（用户 2026-12-13 明确
-                    # 要求「预览仅限 mov」）。照片这一格空着，占位保证各行对齐。
-                    if _is_mov(r):
+                    # 要求「预览仅限 mov」）。
+                    with next(_it):
                         if st.button("帧", key=f"{key_prefix}f_{aid}",
                                      help="12 张覆盖全片的抽帧预览（首次要等 2–6 秒）"):
                             _open_dialog("preview_id", aid)
-                with c5:
+                with next(_it):
+                    if st.button("删", key=f"{key_prefix}d_{aid}",
+                                 help="删除这个素材（逻辑删除，之后可在左侧「已删除」恢复）"):
+                        _open_dialog("del_id", aid)
+                with next(_it):
+                    if st.button("改", key=f"{key_prefix}m_{aid}",
+                                 help="修改详情：地名、经纬度、人物、中文描述"):
+                        _open_dialog("edit_id", aid)
+                with next(_it):
                     if st.button("详", key=f"{key_prefix}i_{aid}",
                                  help="详情：路径、地点、拍摄参数、人物、描述、评分"):
                         _open_dialog("detail_id", aid)

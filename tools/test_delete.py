@@ -137,7 +137,7 @@ def main():
         at.session_state["sel"] = set(int(i) for i in df0["id"])
         at.run()
         assert not at.exception, at.exception
-        # v1.11.0 起卡片一行五项，全是单字标签：选 / 改 / 删 / 帧 / 详
+        # v1.11.1 起卡片一行控件，全是单字标签：选 / 帧 / 删 / 改 / 详
         boxes = [c for c in at.checkbox if c.label == "选"]
         edits = [b for b in at.button if b.label == "改"]
         dels = [b for b in at.button if b.label == "删"]

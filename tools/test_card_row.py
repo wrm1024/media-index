@@ -6,15 +6,17 @@
 为什么要有这个测试：卡片工具栏是**纯布局**，改坏了不会报错，只会让用户看到
 「五个按钮又换行了」。AppTest 量不出像素宽度，所以这里锁的是它的全部前置条件：
 
-1. 每张卡片都有 选 / 改 / 删 / 详 四个控件，数量严格等于卡片数
+1. 每张卡片都有 选 / 删 / 改 / 详 四个控件，数量严格等于卡片数
    （少一个 = 某一列根本没写进去，或者 key 撞了被 Streamlit 吞了）
-2. 「帧」只在 .mov 上出现：逐个取按钮 key 里的 id 回库核对 ext，其它格式出现
-   就是越界（用户明确要求「预览仅限 mov」）
-3. 卡片下面不再有 expander；旧标签「选入素材篮」「🎞 预览全片」必须消失
-4. 点「详」能弹出详情弹窗，里面有路径 / 拍摄时间 / 各项评分
-5. CARD_CSS 注入成功，且**每一条都带 st-key-cardgrid_ 前缀**——漏掉前缀就会变成
+2. 「帧」只在 .mov 上出现，且**数量等于本页 .mov 卡片数**：逐个取按钮 key 里的
+   id 回库核对 ext，其它格式出现就是越界（用户明确要求「预览仅限 mov」）
+3. 顺序是 选 → 帧 → 删 → 改 → 详（2026-12-13 用户指定：帧排第二，照片少一列
+   就没有空洞，若放末尾空位会夹在中间像少画一个按钮）
+4. 卡片下面不再有 expander；旧标签「选入素材篮」「🎞 预览全片」必须消失
+5. 点「详」能弹出详情弹窗，里面有路径 / 拍摄时间 / 各项评分
+6. CARD_CSS 注入成功，且**每一条都带 st-key-cardgrid_ 前缀**——漏掉前缀就会变成
    全局规则，把侧栏和弹窗里的按钮一起压成 30px
-6. 布局常量还在：五项 + gap=2（默认 1rem，四道间隙吃掉 64px，卡片放不下）
+7. 布局常量还在：有帧 5 列 / 无帧 4 列（照片不留空占位）+ gap=2
 """
 from __future__ import annotations
 
@@ -73,15 +75,13 @@ def main() -> int:
     print("\n【一行五项的组成】")
     check(n > 0, f"本页有 {n} 张卡片")
     check(len(edits) == n, f"「改」{len(edits)} 个 = 卡片数 {n}",
-          "有卡片缺「改」，检查 c2 列是否漏写")
+          "有卡片缺「改」，检查列是否漏写")
     check(len(dels) == n, f"「删」{len(dels)} 个 = 卡片数 {n}",
-          "有卡片缺「删」，检查 c3 列是否漏写")
+          "有卡片缺「删」，检查列是否漏写")
     check(len(dets) == n, f"「详」{len(dets)} 个 = 卡片数 {n}",
-          "有卡片缺「详」，检查 c5 列是否漏写")
-    check(len(frames) <= n, f"「帧」{len(frames)} 个 ≤ 卡片数 {n}",
-          "帧比卡片还多，说明同一个 key 被写了两遍")
+          "有卡片缺「详」，最后一列是否漏写")
 
-    print("\n【「帧」只给 .mov】")
+    print("\n【「帧」只给 .mov，且不多不少】")
     bad = []
     for b in frames:
         aid = aid_of(b.key)
@@ -95,13 +95,13 @@ def main() -> int:
             bad.append((aid, f"{row[0]}/{row[1]}"))
     check(not bad, "每个「帧」对应一条 .mov", f"越界 {bad[:3]}")
 
-    # mp4/avi 若有卡片在本页，必须一个「帧」都没有
     page_ids = {aid_of(b.key) for b in edits}
-    no_mov = {i for i in page_ids if i and (one(
-        "SELECT lower(ext) FROM assets WHERE id=?", (i,)) or [""])[0] != "mov"}
+    mov_cards = {i for i in page_ids if i and (one(
+        "SELECT kind, lower(ext) FROM assets WHERE id=?", (i,)) or ("", ""))[1] == "mov"}
     frame_ids = {aid_of(b.key) for b in frames}
-    check(not (no_mov & frame_ids), "非 mov 的卡片没有「帧」",
-          f"错给 {sorted((no_mov & frame_ids))[:5]}")
+    check(frame_ids == mov_cards,
+          f"本页 .mov 卡片 {len(mov_cards)} 张，「帧」正好 {len(frames)} 个",
+          f"缺 {sorted(mov_cards - frame_ids)[:5]} / 多 {sorted(frame_ids - mov_cards)[:5]}")
 
     print("\n【旧的东西必须消失】")
     check(not [c for c in at.checkbox if c.label == "选入素材篮"],
@@ -140,12 +140,21 @@ def main() -> int:
     check(all("st-key-cardgrid_" in ln for ln in rules),
           "每条规则都带 st-key-cardgrid_ 前缀（不会污染侧栏/弹窗）",
           f"漏前缀：{[ln.strip()[:50] for ln in rules if 'st-key-cardgrid_' not in ln][:2]}")
-    m = re.search(r"st\.columns\(\s*\[([^\]]+)\],\s*gap=2\)", src, re.S)
-    check(m is not None and "gap=2" in src,
-          "布局常量还在：五项 + gap=2（默认 1rem 四道要吃 64px）")
-    if m:
-        ratios = [x.strip() for x in m.group(1).split(",")]
-        check(len(ratios) == 5, f"工具栏是 5 列（实际 {len(ratios)}）", m.group(0)[:60])
+    print("\n【顺序与列数】")
+    a = src.index("_has_frame = _is_mov(r)")
+    b = src.index('_open_dialog("detail_id", aid)', a)
+    seg = src[a:b]
+    marks = ['st.checkbox("选"', 'st.button("帧"', 'st.button("删"',
+             'st.button("改"', 'st.button("详"']
+    pos = [seg.find(k) for k in marks]
+    check(all(p >= 0 for p in pos) and pos == sorted(pos),
+          "顺序是 选 → 帧 → 删 → 改 → 详", f"位置 {pos}（-1 = 没找到）")
+
+    check("[1.4, 0.6, 0.6, 0.6, 0.6]" in src
+          and "else [1.4, 0.6, 0.6, 0.6]" in src,
+          "有帧 5 列 / 无帧 4 列（照片不留空占位）")
+    check("gap=2" in src,
+          "gap=2（默认 1rem 四道要吃 64px，卡片放不下）")
     check('st.container(key=f"cardgrid_' in src,
           "卡片区包在 st-key-cardgrid_ 容器里（样式的作用域锚点）")
 
