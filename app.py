@@ -995,11 +995,13 @@ def render_cards(sub: pd.DataFrame, ncol: int, key_prefix: str):
     recs = sub.to_dict("records")
     # 点卡片图 → 浏览器新标签页看大图（不盖住界面、不触发 rerun）。
     # 服务没起来就把 link 留空，退回原来的页内全屏——宁可贵一点也不能给个 404 的链接。
-    # 视频（含 Live Photo 的 .MOV）走 /raw/：对它们来说「点开看大的」意思是看整段
-    # 片子，而 /i/ 是给 PIL 解码的，mp4/mov 进去只会 500。
+    # 视频（含 Live Photo 的 .MOV）走 /v/：那里会用 ffmpeg 重封装成 H.264+AAC 的 MP4。
+    # 不能走 /raw/——原片是 QuickTime 容器（ftyp=qt）+ lpcm 音轨，Chrome/Edge
+    # 两个都不认，打开就变成下载（实测，见 img_server.py 顶部注释）。
     _base = img_base() if img_alive() else ""
     _big = f"{_base}/i/" if _base else ""
-    _raw = f"{_base}/raw/" if _base else ""
+    _vid = f"{_base}/v/" if _base else ""
+    # /raw/<id> 仍然由 img_server 提供（下原片用），但界面上的播放链接一律不指向它
     # Live Photo 的 .MOV 已被折叠掉（见 fold_live），df 里只剩 4 个「照片已删」
     # 的孤儿 MOV 还会走到这条回退路径。做成惰性：常态一次都不查库。
     _lp = None
@@ -1022,7 +1024,7 @@ def render_cards(sub: pd.DataFrame, ncol: int, key_prefix: str):
                 if tp:
                     _t1 = time.perf_counter()
                     if _big:
-                        _link = (f"{_raw}{aid0}" if r.get("kind") in ("video", "live")
+                        _link = (f"{_vid}{aid0}" if r.get("kind") in ("video", "live")
                                  else f"{_big}{aid0}")
                     else:
                         _link = None
@@ -1050,9 +1052,9 @@ def render_cards(sub: pd.DataFrame, ncol: int, key_prefix: str):
                 if _ln:
                     _lid = int(r.get("live_id") or 0)
                     _txt = f"▶ LIVE {fmt_duration(float(r.get('live_sec') or 0))}"
-                    if _raw and _lid:
+                    if _vid and _lid:
                         st.markdown(
-                            f"<a href='{_raw}{_lid}' target='_blank' "
+                            f"<a href='{_vid}{_lid}' target='_blank' "
                             f"title='点这里在新标签页播放这段实况视频' "
                             f"style='{_badge_css};background:#ff6a00;color:#fff;"
                             f"text-decoration:none'>{_txt}</a>",

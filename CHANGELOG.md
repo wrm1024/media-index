@@ -5,6 +5,41 @@
 
 ## [Unreleased]
 
+## [1.10.0] - 2026-12-13
+
+修「MOV / MP4 点开预览直接变成下载」。
+
+用户原话：「mov格式，预览不会显示，直接变成下载了」。实测根因不在编码——
+iPhone 的 MOV 里是 h264 / avc1，浏览器能解。卡住的是两处元数据：
+
+- `ftyp` brand 是 `qt  `（QuickTime），Chrome / Edge 只认 `isom` / `mp42`；
+- 音轨是 `pcm_s16le` / `lpcm`（未压缩 PCM），MP4 解复用器不认这个 tag。
+
+`/raw/` 又把这些原片标成 `Content-Type: video/quicktime`，浏览器一看没有
+对应播放器，直接转成下载。影响面是全库 10,424 个 `.mov`（Live 6,825 +
+视频 3,599），另有 lrv 110 / avi 54 / wmv 1 同样打不开；`.mp4` 770 个正常。
+
+- 新增 `/v/<id>`：ffmpeg 重封装成 H.264 + AAC 的 MP4（`+faststart`），
+  缓存在 `previews/video/`，按条数上限 400 / 保留 300 清理
+- **两级策略**：先 `-c:v copy` 换容器（h264 源 0.96 秒出片、原画质、原分辨率）；
+  出来的编码浏览器不认（hevc / mpeg4）再重编码并缩到长边 1280；重编码崩了退回
+  copy 结果。为什么必须留这条退路：本库抽样 50 条，h264 只占 34%，其余是 hevc，
+  而 iPhone 那种 0.1–0.3 秒的极短 HEVC 用 ffmpeg 解码必崩（`-17 File exists`，
+  `-threads 1` / `-err_detect ignore_err` / `-ignore_editlist` / `-t` 限长全试过），
+  只有不解码的 copy 能过
+- `/v/` 支持 Range（206），长片能拖进度条；`Accept-Ranges` 从 `none` 改成 `bytes`
+  （以前写 none 等于告诉浏览器「这文件不能跳」）
+- 超过 80 MB 的片子不同步等：先回一个每 3 秒自动刷新的「正在转码」页（附
+  「下载原始文件」兜底），后台线程转完自动变播放器。GoPro 那条 922 MB / 30 分钟
+  的 LRV 同步等要一分多钟，白屏会被当成「又坏了」
+- 卡片图、`▶ LIVE` 徽章、孤儿 Live 的链接全部从 `/raw/` 改为 `/v/`；
+  `/raw/` 保留，只作「下原片」用途
+- `health` 增加 `video` 与 `ffmpeg` 字段；ffmpeg 探测顺序为 `MEDIA_FFMPEG`
+  环境变量 → PATH → 项目内 → `D:\Software\ffmpeg*\bin`（目录名带日期，不写死）
+- `test_img_server.py` 17 → 22 项（新增 ftyp 判定、Range 206、416、二次缓存、
+  等待页）；`test_big_link.py` 断言同步改为「视频/Live 走 /v/，任何播放链接
+  不许指向 /raw/」
+
 ## [1.9.0] - 2026-12-13
 
 Live Photo 折叠：一张照片只出一张卡片，卡片上打橙色 `▶ LIVE` 徽章。

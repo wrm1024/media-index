@@ -13,8 +13,13 @@
 3. 大图服务的地址写死成 127.0.0.1 —— 本机看着正常，用 Tailscale 从别的
    机器打开就必然 404（那个地址在对方机器上是它自己）。
 
-所以断言：每张卡片都有 link、图片走 /i/、视频走 /raw/、端口是 8502、
+所以断言：每张卡片都有 link、图片走 /i/、视频走 /v/、端口是 8502、
 host 来自请求头而不是常量。
+
+注意 /v/ 与 /raw/ 的区别（2026-12-13 用户报「MOV 预览直接变下载」后定稿）：
+    /v/    ffmpeg 重封装成 H.264+AAC 的 MP4，浏览器能直接播；
+    /raw/  原片。MOV 的 ftyp 是 qt + 音轨是 lpcm，Chrome/Edge 两个都不认，
+           打开就是下载。界面上任何播放链接都不许再指向 /raw/。
 """
 from __future__ import annotations
 
@@ -65,26 +70,27 @@ def main() -> int:
           f"例外 {[p.netloc for p in parsed if p.port != IMG_PORT][:3]}")
     check(all(p.hostname for p in parsed), "link 里都有 host（不是空字符串）")
 
-    # /i/ 与 /raw/ 的区分
+    # /i/ 与 /v/ 的区分
     ids, bad = [], []
     for ln in links:
         if not ln:
             continue
         seg = urlparse(ln).path.strip("/").split("/")
-        if len(seg) != 2 or seg[0] not in ("i", "raw") or not seg[1].isdigit():
+        if len(seg) != 2 or seg[0] not in ("i", "v", "raw") or not seg[1].isdigit():
             bad.append(ln)
             continue
         ids.append((int(seg[1]), seg[0]))
-    check(not bad, "link 形如 /i/<id> 或 /raw/<id>", f"异常 {bad[:3]}")
+    check(not bad, "link 形如 /i/<id> 或 /v/<id>", f"异常 {bad[:3]}")
 
     if ids:
         kinds = kinds_of([i for i, _ in ids])
-        # 视频与 Live Photo 的 .MOV 都必须走 /raw/：/i/ 是给 PIL 的，
-        # mov/mp4 进去只会 500（2026-12-13 实测 IMG_5291.MOV）。
+        # 视频与 Live 的 .MOV 必须走 /v/（ffmpeg 转 MP4）；/i/ 是给 PIL 的，
+        # 而 /raw/ 给原片会让浏览器直接下载（2026-12-13 实测）。
         wrong = [(i, route, kinds.get(i)) for i, route in ids
                  if (route == "i" and kinds.get(i) in ("video", "live"))
-                 or (route == "raw" and kinds.get(i) not in ("video", "live"))]
-        check(not wrong, "图片走 /i/、视频/Live 走 /raw/", f"错配 {wrong[:3]}")
+                 or (route == "v" and kinds.get(i) not in ("video", "live"))
+                 or route == "raw"]
+        check(not wrong, "图片走 /i/、视频/Live 走 /v/", f"错配 {wrong[:3]}")
 
     # 侧栏提示
     notes = " ".join(c.value for c in at.caption) + " ".join(

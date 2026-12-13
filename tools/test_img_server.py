@@ -16,7 +16,10 @@
 7. 不存在的 id 返回 404，不是 500；
 8. /raw/ 返回原文件，且 Content-Disposition 是 inline（不是强制下载）；
 9. ETag 命中返回 304（60 张图重复打开不再走磁盘）；
-10. HEAD 不带 body，但 Content-Length 正确（浏览器预取要用）。
+10. HEAD 不带 body，但 Content-Length 正确（浏览器预取要用）；
+11. /v/ 把 MOV 转成浏览器能播的 MP4（ftyp=isom），支持 Range 206（拖进度条），
+    二次请求走缓存，且**不发** Content-Disposition（发了就又变下载）；
+12. 大文件不阻塞请求，先回一个会自动刷新的「正在转码」页。
 
 服务用**进程内线程**起，不用 Popen：这台机器上 Popen 起的子进程会被按进程树
 回收（日志停在启动那一行、端口没了），测试会莫名其妙连不上。
@@ -61,6 +64,23 @@ def pick(ext: str) -> int | None:
     try:
         row = con.execute("SELECT id FROM assets WHERE ext=? "
                           "AND full_path IS NOT NULL LIMIT 1", (ext,)).fetchone()
+        return row[0] if row else None
+    finally:
+        con.close()
+
+
+def pick_video() -> int | None:
+    """挑一条**小**的视频测转码：Live 只有 3 秒、3MB 左右，转一次一两秒。
+
+    不挑 video 类里最小的就够了吗？也挑 Live——它是最麻烦的一类（ftyp=qt +
+    lpcm 音轨），过了 Live 就说明主链路通了。
+    """
+    con = sqlite3.connect(img_server.DB)
+    try:
+        row = con.execute(
+            "SELECT id FROM assets WHERE kind IN ('live','video') "
+            "AND full_path IS NOT NULL AND bytes IS NOT NULL "
+            "ORDER BY bytes ASC LIMIT 1").fetchone()
         return row[0] if row else None
     finally:
         con.close()
@@ -138,6 +158,50 @@ def main() -> int:
         st, hd, body = req(f"/raw/{jid}")
         check(st == 200 and hd.get("Content-Disposition", "").startswith("inline"),
               "/raw 返回原文件（inline）", f"http={st} {len(body)//1024}KB")
+
+        # 8b 视频 /v/：必须能播，不能变下载
+        vid = pick_video()
+        if vid is None:
+            check(False, "/v 视频转码", "库里没有 live/video 素材，跳过")
+        else:
+            dst = img_server._video_dst(vid)
+            dst.unlink(missing_ok=True)               # 强制走首次转码
+            t0 = time.perf_counter()
+            st, hd, body = req(f"/v/{vid}")
+            first = (time.perf_counter() - t0) * 1000
+            # 判容器：ftyp box 在第 4–8 字节，brand 紧跟其后。只要求不是 `qt  `
+            # ——那正是原 MOV 让浏览器变下载的原因。
+            ok_mp4 = body[4:8] == b"ftyp" and body[8:12] != b"qt  "
+            check(st == 200 and hd.get("Content-Type") == "video/mp4" and ok_mp4,
+                  "/v 转出可播 MP4（ftyp=isom）",
+                  f"http={st} {len(body)//1024}KB {first:.0f}ms")
+            check(hd.get("Accept-Ranges") == "bytes" and not hd.get("Content-Disposition"),
+                  "/v 支持 Range 且不强制下载",
+                  f"ranges={hd.get('Accept-Ranges')}")
+
+            # 8c Range → 206（拖进度条靠这个）
+            st2, hd2, body2 = req(f"/v/{vid}", headers={"Range": "bytes=0-999"})
+            cr = hd2.get("Content-Range", "")
+            check(st2 == 206 and len(body2) == 1000 and cr.startswith("bytes 0-999/"),
+                  "Range 请求返回 206", f"http={st2} {cr} {len(body2)}B")
+
+            st3, _, body3 = req(f"/v/{vid}", headers={"Range": "bytes=999999999-"})
+            check(st3 == 416, "越界 Range 返回 416", f"http={st3}")
+
+            # 8d 缓存命中：第二次不该再调 ffmpeg
+            t0 = time.perf_counter()
+            st4, hd4, body4 = req(f"/v/{vid}")
+            second = (time.perf_counter() - t0) * 1000
+            check(st4 == 200 and len(body4) == len(body) and second < first,
+                  "/v 二次请求走缓存", f"{second:.0f}ms（首次 {first:.0f}ms）")
+
+        st, hd, body = req("/health")
+        check(b'"ffmpeg": true' in body, "health 报告 ffmpeg 可用", body.decode()[:120])
+
+        # 8e 等待页（大文件路径）——只测生成结果，不真跑转码
+        pg = img_server.video_waiting_page(123, "LRV_0001.lrv", 922 * 1024 * 1024)
+        check("正在转码" in pg and "/raw/123" in pg and 'http-equiv="refresh"' in pg,
+              "大文件等待页含刷新与下载兜底")
 
         # 6 非法 id
         for bad in ("/i/abc", "/i/../../index.db", "/i/999999999999", "/t/-1"):
