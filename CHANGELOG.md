@@ -5,6 +5,28 @@
 
 ## [Unreleased]
 
+## [1.8.1] - 2026-12-13
+
+新增 `tools/hide_by_region.py`：按 GPS 省份批量逻辑删除。
+
+起因是把 2017 年桂林/北海那趟的 146 张一次性收进「已删除」。界面上逐张勾选
+不现实（146 张里还有 34 个 Live Photo 的 .MOV 要和 JPG 成对处理），而且批量
+操作必须能一次撤回，所以做成命令行工具而不是加个按钮。
+
+- 默认 dry-run：打印类型/地点/日期分布和逐条清单，库里一个字不动；
+  `--apply` 才写库，写前把整批 id 落到 `logs/hidden_batches/hide_<省>_<时间>.json`
+- `--undo <清单>` 按 id 精确恢复；`--stats` 看各省素材数
+- 判定口径收敛在一条 SQL 里：`round(gps_lat,2)/round(gps_lon,2)` 对齐 `geo`
+  网格取 `prov`，与界面「地理信息」筛选同一套网格，不会出现「界面算广西、
+  脚本算广东」
+- 只用 `INSERT OR IGNORE` 写 `hidden_asset`，已存在的 id 不覆盖原 `hidden_at`；
+  重复执行幂等。不 UPDATE `assets`、不 DELETE、不动 NAS
+- 写库前检查同 `group_id` 的兄弟是否被漏下（Live Photo 配对、连拍副本）：
+  本次 146 项涉及 33 个 group，同组残留 0
+
+顺带确认了 `_load_df()` 是唯一数据入口，剔删在库层完成，页签/筛选/导出/
+复制全部自然看不到，不需要在各处补 `not in hidden`。
+
 ## [1.8.0] - 2026-12-13
 
 点卡片图看大图，从「页内全屏遮罩」改成「浏览器新标签页」。
