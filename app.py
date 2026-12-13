@@ -139,6 +139,33 @@ SCORE_LABELS = {
 
 st.set_page_config(page_title="素材索引", layout="wide", page_icon="🎬")
 
+# 卡片工具栏的紧凑样式（v1.11.0「一行五项」）。
+#
+# 为什么非压不可：卡片最宽约 200px，窄窗口（1280 屏 6 列）只有 150px。Streamlit
+# 按钮默认 padding .25rem .75rem、min-height 2.5rem，五项（勾选 + 改/删/帧/详）
+# 加起来约 250px，必然换行。压到 padding .3rem、高 1.85rem 之后约 132px，两种
+# 宽度都放得下。
+#
+# 作用域：st.container(key="cardgrid_xxx") 会在 DOM 上生成 st-key-cardgrid_xxx
+# 类名（见前端 Cf()：`st-key-` + key 里非 [a-zA-Z0-9_-] 的字符换成 `-`）。这里
+# 只用属性前缀匹配，所以侧栏、三个弹窗、导出区的按钮一律不受影响。
+#
+# 升级 Streamlit 后要复核一次：stButton / stCheckbox 是前端内部 testid，改了名
+# 这段就静默失效，表现是所有按钮忽然变高变宽、这一行又换行。
+# tools/test_card_row.py 会锁住「CSS 在、作用域对、五项齐全」，但视觉只能肉眼看。
+CARD_CSS = """
+<style>
+[class*="st-key-cardgrid_"] [data-testid="stButton"] button {
+  padding: 0 .3rem;
+  min-height: 1.85rem;
+  line-height: 1.2;
+}
+[class*="st-key-cardgrid_"] [data-testid="stCheckbox"] { margin: 0; }
+[class*="st-key-cardgrid_"] [data-testid="stCheckbox"] label { gap: .3rem; }
+</style>
+"""
+st.markdown(CARD_CSS, unsafe_allow_html=True)
+
 
 @st.cache_resource(show_spinner="加载语义模型……")
 def get_clip():
@@ -803,6 +830,18 @@ def _ok(v) -> bool:
     return v is not None and v == v
 
 
+def _is_mov(r: dict) -> bool:
+    """要不要给这张卡片「帧」按钮（12 帧看全片）。
+
+    只认 .mov：Live Photo 折叠后的照片行 ext 是 JPEG/HEIC，不会进来；4 个孤儿
+    Live 片段（照片已删）kind='live' 且 ext='mov'，给它们也留着，否则那几段
+    视频既不能播也没预览入口。mp4/avi 直接点卡片图播放，播放器自己能拖进度。
+    """
+    if r.get("kind") not in ("video", "live"):
+        return False
+    return str(r.get("ext") or "").lower() == "mov"
+
+
 def fmt_size(mb) -> str:
     if not _ok(mb):
         return "-"
@@ -949,15 +988,15 @@ def detail_block(r: dict):
 
 
 def _open_dialog(key: str, asset_id: int) -> None:
-    """打开一个弹窗，并清掉另外两个的排队状态。
+    """打开一个弹窗，并清掉另外几个的排队状态。
 
-    三个弹窗共用 session_state 里的「待打开」标记（edit_id / del_id / preview_id）。
-    必须互斥，否则会出现：点 🎞 预览 → 点 ✕ 关掉 → 再点 🗑，预览又自己弹回来。
-    原因是关闭弹窗只是界面行为，标记还留在 session_state 里，下一次 fragment
-    重绘照着标记又把弹窗建了一遍。这里在「开新的」时把旧标记清掉，
+    四个弹窗共用 session_state 里的「待打开」标记（edit_id / del_id / preview_id /
+    detail_id）。必须互斥，否则会出现：点「帧」预览 → 点 ✕ 关掉 → 再点「删」，
+    预览又自己弹回来。原因是关闭弹窗只是界面行为，标记还留在 session_state 里，
+    下一次 fragment 重绘照着标记又把弹窗建了一遍。这里在「开新的」时把旧标记清掉，
     再加上 dialog 的 on_dismiss 回调（点 ✕ / 按 Esc 时清标记），两头都堵住。
     """
-    for k in ("preview_id", "edit_id", "del_id"):
+    for k in ("preview_id", "edit_id", "del_id", "detail_id"):
         if k != key:
             st.session_state.pop(k, None)
     st.session_state[key] = asset_id
@@ -965,13 +1004,13 @@ def _open_dialog(key: str, asset_id: int) -> None:
 
 @st.fragment
 def render_cards(sub: pd.DataFrame, ncol: int, key_prefix: str):
-    """缩略图墙 + 详情折叠 + 勾选框。key 必须带前缀，否则不同页签会抢同一个 widget。
+    """缩略图墙 + 一行五项工具栏。key 必须带前缀，否则不同页签会抢同一个 widget。
 
     为什么整个函数包成 fragment：
     Streamlit 的 st.tabs 会把**所有**页签的内容都执行一遍——"网格浏览"60 张、
     "按地点分组"又 60 张、"人物"页再 30 张，一共 150 张卡片、366 个 widget。
     实测每次点击按钮（哪怕只是点个删除）都要整页重绘 3.3 秒，其中图片占
-    46ms/张。包进 fragment 之后，点卡片上的 ✏️/🗑/勾选只重绘这一片卡片区，
+    46ms/张。包进 fragment 之后，点卡片上的 改/删/勾选只重绘这一片卡片区，
     侧栏筛选、另外两个页签都不动，实测 2.46 秒降到 1.45 秒。
 
     也因此，弹窗必须在 fragment **内部**调用：放在外面的话，fragment 重绘
@@ -1008,9 +1047,13 @@ def render_cards(sub: pd.DataFrame, ncol: int, key_prefix: str):
     _t_img = 0.0
     _n_img = 0
     _kb_img = 0
+    # 整片卡片区包在一个带 key 的容器里，唯一目的是给上面的 CARD_CSS 一个作用域
+    # （前端会生成 st-key-cardgrid_xxx 类名）。不用 with 而用 grid.columns()，
+    # 是为了不动下面那一大段缩进。
+    grid = st.container(key=f"cardgrid_{key_prefix}")
     for i in range(0, len(recs), ncol):
         chunk = recs[i:i + ncol]
-        cols = st.columns(ncol)
+        cols = grid.columns(ncol)
         for c, r in zip(cols, chunk):
             with c:
                 aid0 = int(r["id"])
@@ -1068,13 +1111,8 @@ def render_cards(sub: pd.DataFrame, ncol: int, key_prefix: str):
                     st.markdown(
                         f"<div style='{_badge_css};background:#b3b3b3;color:#fff'>"
                         "▶ LIVE · 原片已删</div>", unsafe_allow_html=True)
-                # 视频才有「预览全片」：点开弹窗看 12 张覆盖全片的抽帧图。
-                # 图片（照片/raw/Live 的照片部分）保持原样，不显示这个按钮。
-                if r.get("kind") == "video":
-                    if st.button("🎞 预览全片", key=f"{key_prefix}prev_{aid0}",
-                                 use_container_width=True,
-                                 help="弹出 12 张覆盖全片的抽帧图，快速看完整段视频"):
-                        _open_dialog("preview_id", aid0)
+                # 播放不再占控件位：LIVE 点橙色徽章播、视频/MOV 点卡片图播（/v/）、
+                # 照片点图看大图（/i/）。这里只放「看全片抽帧」的入口。
                 scores = " ".join(
                     f"{tag}{int(r[col])}" if _ok(r[col]) else f"{tag}-"
                     for tag, col in (("E", "exposure_score"), ("S", "sharpness_score"),
@@ -1085,26 +1123,41 @@ def render_cards(sub: pd.DataFrame, ncol: int, key_prefix: str):
                 else:
                     st.caption(str(r["name"])[:26])
 
-                # 一行要放三样东西：勾选 + 改 + 删。卡片只有 200px 宽，
-                # 两个文字按钮必然换行，所以后两个只用图标，鼠标悬浮给完整说明。
-                # 图标按钮**不加** use_container_width：卡片窄的时候列宽可能只有
-                # 34px，撑满会把 emoji 裁掉；让它保持自然宽度（约 40px），
-                # 顶多压到两列之间的 16px 间隙上，看不出来，也不会换行。
+                # 一行五项：选 / 改 / 删 / 帧 / 详。
+                #
+                # 为什么全是单字：卡片 200px（窄窗口 150px），五个控件按默认尺寸
+                # 要 250px，必然换行。配合 CARD_CSS 压缩后约 132px，两种宽度都
+                # 放得下。双字（修改/删除/预览/详情）要 188px，200px 刚好卡满、
+                # 150px 会被裁掉，所以不用。
+                # gap=2：默认 1rem，四道间隙就吃掉 64px。
+                # 每列都写满（没有内容时留空列）是为了让整片网格的按钮对齐。
                 aid = int(r["id"])
-                c1, c2, c3 = st.columns([1.4, 0.35, 0.35])
+                c1, c2, c3, c4, c5 = st.columns(
+                    [1.3, 0.6, 0.6, 0.6, 0.6], gap=2)
                 with c1:
-                    st.checkbox("选入素材篮", key=f"{key_prefix}c_{aid}",
-                                value=aid in sel, on_change=toggle, args=(aid,))
+                    st.checkbox("选", key=f"{key_prefix}c_{aid}",
+                                value=aid in sel, on_change=toggle, args=(aid,),
+                                help="选入素材篮（左侧「导出 / 复制」用这一批）")
                 with c2:
-                    if st.button("✏️", key=f"{key_prefix}m_{aid}",
+                    if st.button("改", key=f"{key_prefix}m_{aid}",
                                  help="修改详情：地名、经纬度、人物、中文描述"):
                         _open_dialog("edit_id", aid)
                 with c3:
-                    if st.button("🗑", key=f"{key_prefix}d_{aid}",
+                    if st.button("删", key=f"{key_prefix}d_{aid}",
                                  help="删除这个素材（逻辑删除，之后可在左侧「已删除」恢复）"):
                         _open_dialog("del_id", aid)
-                with st.expander("详情"):
-                    detail_block(r)
+                with c4:
+                    # 只有 .mov 给「帧」：12 张覆盖全片的抽帧图。mp4/avi 点卡片图
+                    # 就能直接播、播放器能拖进度，不需要抽帧（用户 2026-12-13 明确
+                    # 要求「预览仅限 mov」）。照片这一格空着，占位保证各行对齐。
+                    if _is_mov(r):
+                        if st.button("帧", key=f"{key_prefix}f_{aid}",
+                                     help="12 张覆盖全片的抽帧预览（首次要等 2–6 秒）"):
+                            _open_dialog("preview_id", aid)
+                with c5:
+                    if st.button("详", key=f"{key_prefix}i_{aid}",
+                                 help="详情：路径、地点、拍摄参数、人物、描述、评分"):
+                        _open_dialog("detail_id", aid)
 
     if PERF_ON and _n_img:
         # st.image 是这台机器上最大的一笔单项开销（读文件 + 生成 image proto +
@@ -1125,7 +1178,7 @@ def render_cards(sub: pd.DataFrame, ncol: int, key_prefix: str):
     # 弹窗放在 fragment 内部末尾。放进循环里会导致每张卡片各调一次 st.dialog
     # （同一个弹窗叠 60 层），放在 fragment 外面则根本不会被触发。
     #
-    # 三个 key 互斥：只允许一个弹窗在排队。不加这条会出现「关了预览，再点删除，
+    # 四个 key 互斥：只允许一个弹窗在排队。不加这条会出现「关了预览，再点删除，
     # 预览又自己弹回来」——因为点 ✕ 只是关掉了界面，session_state 里的
     # preview_id 还在，下一次 fragment 重绘又照着它把弹窗建了一遍。
     if st.session_state.get("edit_id"):
@@ -1134,6 +1187,8 @@ def render_cards(sub: pd.DataFrame, ncol: int, key_prefix: str):
         delete_dialog(int(st.session_state["del_id"]))
     if st.session_state.get("preview_id"):
         video_preview_dialog(int(st.session_state["preview_id"]))
+    if st.session_state.get("detail_id"):
+        detail_dialog(int(st.session_state["detail_id"]))
 
 
 def live_extras(ids) -> dict:
@@ -1633,6 +1688,40 @@ def video_preview_dialog(asset_id: int):
     if st.button("关闭预览", key=f"prevclose_{asset_id}", use_container_width=True):
         _dismiss("preview_id")
         st.rerun()
+
+
+def _row_of(asset_id: int) -> dict | None:
+    """按 id 从共享 df 里捞一行 dict，给详情弹窗用。
+
+    不另写一份 SQL：detail_block 要 30 来个字段，重写一遍 SELECT 迟早和
+    _load_df 走岔（v1.9.0 加 live_* 四列时就漏过）。这里直接复用进程内那份
+    df，过滤 3.9 万行约 1ms。
+    """
+    st_ = _load_state()
+    if st_["df"] is not None and st_.get("schema") == LOAD_SCHEMA:
+        df = st_["df"]
+    else:
+        df = load(db_sig(), data_ver())
+    hit = df.loc[df["id"] == asset_id]
+    if hit.empty:
+        return None
+    return hit.iloc[0].to_dict()
+
+
+@st.dialog("详情", width="large", on_dismiss=lambda: _dismiss("detail_id"))
+def detail_dialog(asset_id: int):
+    """卡片上的「详」：原来挂在卡片下面的折叠面板，现在改成弹窗。
+
+    为什么非搬不可：st.expander 一定占满整个容器宽度，塞进 1/5 列（约 30px）
+    既放不下也没法跟「改 / 删 / 帧」排成一行。搬进弹窗另有一个好处——每张
+    卡片矮 36px，同屏能多放约 20% 的卡片，fragment 重绘也少 60 个节点。
+    """
+    rec = _row_of(asset_id)
+    if rec is None:
+        st.error("这条素材不在库里了（可能刚被删掉）")
+        return
+    detail_block(rec)
+    st.caption("只读详情。要改地名、经纬度、人物、中文描述，点卡片上的「改」。")
 
 
 @st.dialog("确认删除", on_dismiss=lambda: _dismiss("del_id"))

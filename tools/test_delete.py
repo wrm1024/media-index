@@ -137,16 +137,19 @@ def main():
         at.session_state["sel"] = set(int(i) for i in df0["id"])
         at.run()
         assert not at.exception, at.exception
-        boxes = [c for c in at.checkbox if c.label == "选入素材篮"]
-        edits = [b for b in at.button if b.label == "✏️"]
-        dels = [b for b in at.button if b.label == "🗑"]
+        # v1.11.0 起卡片一行五项，全是单字标签：选 / 改 / 删 / 帧 / 详
+        boxes = [c for c in at.checkbox if c.label == "选"]
+        edits = [b for b in at.button if b.label == "改"]
+        dels = [b for b in at.button if b.label == "删"]
+        details = [b for b in at.button if b.label == "详"]
         print("\n【卡片按钮】")
         print(f"  {'✓' if len(edits) == len(boxes) else '✗'} 卡片 {len(boxes)} 张，"
-              f"✏️ 修改 {len(edits)} 个")
-        print(f"  {'✓' if len(dels) == len(boxes) else '✗'} 🗑 删除 {len(dels)} 个")
-        ok &= len(edits) == len(boxes) and len(dels) == len(boxes)
+              f"「改」{len(edits)} 个、「详」{len(details)} 个")
+        print(f"  {'✓' if len(dels) == len(boxes) else '✗'} 「删」{len(dels)} 个")
+        ok &= (len(edits) == len(boxes) and len(dels) == len(boxes)
+               and len(details) == len(boxes))
 
-        # 2) 点第一张卡片的 🗑 → 确认框出现
+        # 2) 点第一张卡片的「删」 → 确认框出现
         t_open = time.time()
         dels[0].click().run()
         t_open = time.time() - t_open
@@ -163,7 +166,7 @@ def main():
         [b for b in at.button if b.label == "确认删除"][0].click().run()
         t_del = time.time() - t_del
         assert not at.exception, at.exception
-        print(f"  点 🗑 到弹窗出现 {t_open:.2f} 秒　点「确认删除」到完成 {t_del:.2f} 秒")
+        print(f"  点「删」到弹窗出现 {t_open:.2f} 秒　点「确认删除」到完成 {t_del:.2f} 秒")
 
         con = sqlite3.connect(app.DB, timeout=30)
         con.execute("PRAGMA busy_timeout=30000")

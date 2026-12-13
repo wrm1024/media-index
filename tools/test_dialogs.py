@@ -88,25 +88,28 @@ def main() -> int:
     del at.session_state["del_id"]
     at.run()
 
-    # 4. 三个标记互斥：连开两个，只留后一个
+    # 4. 四个标记互斥：连开两个，只留后一个
     at2 = AppTest.from_string(
         "import sys; sys.path.insert(0, r'%s')\n"
         "import app\n"
         "app._open_dialog('preview_id', 1)\n"
-        "app._open_dialog('del_id', 2)\n" % HERE,
+        "app._open_dialog('del_id', 2)\n"
+        "app._open_dialog('detail_id', 3)\n" % HERE,
         default_timeout=120)
     at2.run()
     st = at2.session_state
-    check(st.get("del_id") == 2 and "preview_id" not in st,
+    check(st.get("detail_id") == 3 and "preview_id" not in st and "del_id" not in st,
           "_open_dialog 开新弹窗会清掉旧的标记",
-          f"del_id={st.get('del_id')} preview_id={st.get('preview_id')}")
+          f"detail_id={st.get('detail_id')} del_id={st.get('del_id')} "
+          f"preview_id={st.get('preview_id')}")
 
-    # 5. 三个 dialog 都挂了 on_dismiss
+    # 5. 四个 dialog 都挂了 on_dismiss
     # 只看 def 之前那一段装饰器（st.dialog 包完就拿不到回调对象了，只能看源码）
     src = APP.read_text(encoding="utf-8")
     for fn, key in (("video_preview_dialog", "preview_id"),
                     ("delete_dialog", "del_id"),
-                    ("edit_dialog", "edit_id")):
+                    ("edit_dialog", "edit_id"),
+                    ("detail_dialog", "detail_id")):
         idx = src.find(f"def {fn}(")
         window = src[max(0, idx - 400):idx]
         check(idx > 0 and "@st.dialog(" in window and f'_dismiss("{key}")' in window,

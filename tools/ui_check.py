@@ -13,6 +13,7 @@
 """
 from __future__ import annotations
 
+import sqlite3
 import sys
 from pathlib import Path
 
@@ -28,6 +29,24 @@ FORBIDDEN_DETAIL = ["**文件格式**", "**分辨率**", "| 维度 |", "|---|"]
 REQUIRED_SIDEBAR = ["内容", "人物", "地理信息", "文件路径", "画质门槛", "时间与时长", "排序"]
 
 
+def _detail_texts(at: AppTest) -> str:
+    """把详情弹窗里的 markdown/caption 拼成一段。
+
+    v1.11.0 起详情从卡片下的 expander 搬进了 @st.dialog（卡片要一行放五项，
+    expander 占满整行塞不进去）。弹窗内容不一定出现在 at.markdown 里，
+    所以要单独从 dialog 子节点取一遍。
+    """
+    out = [str(m.value) for m in at.markdown]
+    out += [str(c.value) for c in at.caption]
+    for d in at.get("dialog"):
+        for attr in ("markdown", "caption"):
+            try:
+                out += [str(x.value) for x in getattr(d, attr)]
+            except Exception:             # noqa: BLE001
+                pass
+    return "\n".join(out)
+
+
 def main():
     at = AppTest.from_file(str(HERE / "app.py"), default_timeout=300)
     at.run()
@@ -37,9 +56,33 @@ def main():
             print("  ", e.value)
         return 1
 
-    texts = "\n".join(str(m.value) for m in at.markdown)
-    caps = "\n".join(str(c.value) for c in at.caption)
-    body = texts + "\n" + caps
+    # 详情面板已经改成弹窗，先把一条素材的详情打开再读。
+    # 必须排除 hidden_asset：被逻辑删除的条目不会进 df，弹窗只会说「不在库里了」。
+    # 还必须挑一条有相机信息的：没有 EXIF 时 detail_block 整行「拍摄参数」都不输出，
+    # 那是正确行为，但会让「拍摄参数」这条断言假失败。
+    con = sqlite3.connect(f"file:{HERE / 'index.db'}?mode=ro", uri=True)
+    try:
+        row = con.execute("SELECT id FROM assets WHERE kind='photo' AND status='ok' "
+                          "AND id NOT IN (SELECT asset_id FROM hidden_asset) "
+                          "AND (camera_model IS NOT NULL OR camera_make IS NOT NULL) "
+                          "ORDER BY id DESC LIMIT 1").fetchone()
+    finally:
+        con.close()
+    if not row:
+        print("[失败] 库里没有照片，无法检查详情面板")
+        return 1
+    at.session_state["detail_id"] = int(row[0])
+    at.run()
+    if at.exception:
+        print("[失败] 打开详情弹窗后抛异常：")
+        for e in at.exception:
+            print("  ", e.value)
+        return 1
+    if not at.get("dialog"):
+        print("[失败] 设了 detail_id 但详情弹窗没出现")
+        return 1
+
+    body = _detail_texts(at)
 
     ok = True
     print("【详情面板字段】")
@@ -62,19 +105,28 @@ def main():
         ok &= hit
 
     # 还没起名字时，人物块必须给出引导，而不是静默消失
+    # 人物块必须给出状态引导（已打标/未打标/不认识），而不是静默消失。
+    # 文案在 v1.5 之后改成了「已打标 … ｜ 未打标 … 组」，所以别只认旧的那句。
     print("\n【人物筛选引导】")
-    hint = "组人脸没起名字" in caps or "人脸数据" in caps
+    side_caps = "\n".join(str(c.value) for c in at.sidebar.caption)
+    hint = ("打标" in side_caps) or ("人脸" in side_caps)
     print(f"  {'✓' if hint else '✗'} 侧栏人物块有提示文案")
-    if "组人脸没起名字" in caps:
-        line = [c.value for c in at.caption if "组人脸没起名字" in str(c.value)][0]
+    ok &= hint
+    if hint:
+        line = [c.value for c in at.sidebar.caption
+                if "打标" in str(c.value) or "人脸" in str(c.value)][0]
         print(f"     「{line}」")
 
     print("\n【页签】")
+    # v1.7.0 起不用 st.tabs（它会把所有页签都执行一遍），改成 segmented_control
+    segs = [g for g in getattr(at, "button_group", [])]
     tabs = [t for t in at.tabs] if hasattr(at, "tabs") else []
-    print(f"  页签数量：{len(tabs)}")
-    for t in tabs:
-        print("   ", t.label if hasattr(t, "label") else t)
-    ok &= len(tabs) >= 3
+    n_views = max([len(g.options) for g in segs] + [len(tabs)] or [0])
+    for g in segs:
+        print("   ", getattr(g, "label", ""), g.options)
+    print(f"  视图数：{n_views}（segmented_control {len(segs)} 个，tabs {len(tabs)} 个）")
+    print(f"  {'✓' if n_views >= 3 else '✗'} 至少 3 个视图")
+    ok &= n_views >= 3
 
     print("\n【指标卡】", [m.value for m in at.metric])
     print(f"\n{'[通过]' if ok else '[失败]'} 界面细节检查")
